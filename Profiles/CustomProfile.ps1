@@ -482,6 +482,9 @@ $Global:ModuleLoaderLogicHasRun = $false
 $Global:ModuleLoaderFailed     = $false
 $ModuleLoaderPath              = Join-Path $Global:ProfileModulesPath 'ModuleLoader.psm1'
 Import-ProfileModule -Path $ModuleLoaderPath -Name 'ModuleLoader' -Critical
+# Modules can extend PATH (e.g. with ~/.local/bin); re-evaluate so launchers that only now resolve win
+# over the built-in aliases. User-defined aliases are still preserved.
+Update-ClipboardAliasOwnership
 
 # --- Load Other Standard/External Modules ---
 if ((Get-Command winget -ErrorAction SilentlyContinue) -and (Get-Module -ListAvailable -Name Microsoft.WinGet.CommandNotFound)) {

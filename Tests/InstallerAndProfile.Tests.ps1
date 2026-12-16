@@ -1,77 +1,80 @@
-$ErrorActionPreference = 'Stop'
+# Pester 5 runs file-level code only during discovery; setup must live in BeforeAll to be visible in It blocks.
+BeforeAll {
+    $ErrorActionPreference = 'Stop'
 
-$repoRoot = Split-Path $PSScriptRoot -Parent
-$pwshPath = (Get-Process -Id $PID).Path
-$bootstrapScript = Join-Path $repoRoot 'Profiles\Install-ProfileBootstrap.ps1'
-$customProfile = Join-Path $repoRoot 'Profiles\CustomProfile.ps1'
-$setupNoAdmin = Join-Path $repoRoot 'Setup-NoAdmin.ps1'
+    $repoRoot = Split-Path $PSScriptRoot -Parent
+    $pwshPath = (Get-Process -Id $PID).Path
+    $bootstrapScript = Join-Path $repoRoot 'Profiles\Install-ProfileBootstrap.ps1'
+    $customProfile = Join-Path $repoRoot 'Profiles\CustomProfile.ps1'
+    $setupNoAdmin = Join-Path $repoRoot 'Setup-NoAdmin.ps1'
 
-function Assert-True {
-    param([bool]$Condition, [string]$Message)
-    if (-not $Condition) { throw $Message }
-}
-
-function Assert-Equal {
-    param($Expected, $Actual, [string]$Message)
-    if ($Expected -ne $Actual) {
-        throw "$Message (expected: '$Expected', actual: '$Actual')"
+    function Assert-True {
+        param([bool]$Condition, [string]$Message)
+        if (-not $Condition) { throw $Message }
     }
-}
 
-function New-IsolatedFixture {
-    param([string]$Name)
-    $base = Join-Path ([System.IO.Path]::GetTempPath()) ("w11-test-$Name-" + [guid]::NewGuid().ToString('N'))
-    $homeDir = Join-Path $base 'home'
-    $localAppData = Join-Path $base 'localappdata'
-    $backupDir = Join-Path $base 'backups'
-    $profilePath = Join-Path $homeDir 'Documents\PowerShell\Microsoft.PowerShell_profile.ps1'
-    New-Item -ItemType Directory -Path $homeDir, $localAppData, $backupDir, (Split-Path $profilePath -Parent) -Force | Out-Null
-    return @{
-        Base         = $base
-        Home         = $homeDir
-        LocalAppData = $localAppData
-        BackupDir    = $backupDir
-        ProfilePath  = $profilePath
+    function Assert-Equal {
+        param($Expected, $Actual, [string]$Message)
+        if ($Expected -ne $Actual) {
+            throw "$Message (expected: '$Expected', actual: '$Actual')"
+        }
     }
-}
 
-function Remove-IsolatedFixture {
-    param($Fixture)
-    if ($Fixture -and (Test-Path -LiteralPath $Fixture.Base)) {
-        Remove-Item -LiteralPath $Fixture.Base -Recurse -Force -ErrorAction SilentlyContinue
+    function New-IsolatedFixture {
+        param([string]$Name)
+        $base = Join-Path ([System.IO.Path]::GetTempPath()) ("w11-test-$Name-" + [guid]::NewGuid().ToString('N'))
+        $homeDir = Join-Path $base 'home'
+        $localAppData = Join-Path $base 'localappdata'
+        $backupDir = Join-Path $base 'backups'
+        $profilePath = Join-Path $homeDir 'Documents\PowerShell\Microsoft.PowerShell_profile.ps1'
+        New-Item -ItemType Directory -Path $homeDir, $localAppData, $backupDir, (Split-Path $profilePath -Parent) -Force | Out-Null
+        return @{
+            Base         = $base
+            Home         = $homeDir
+            LocalAppData = $localAppData
+            BackupDir    = $backupDir
+            ProfilePath  = $profilePath
+        }
     }
-}
 
-function Invoke-IsolatedPwsh {
-    param(
-        [Parameter(Mandatory)][AllowEmptyString()][string[]]$Arguments,
-        [hashtable]$Environment = @{},
-        [int]$TimeoutMs = 30000
-    )
-
-    $psi = [System.Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = $pwshPath
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.RedirectStandardInput = $true
-    foreach ($arg in $Arguments) { $psi.ArgumentList.Add($arg) }
-    foreach ($k in $Environment.Keys) { $psi.Environment[$k] = [string]$Environment[$k] }
-
-    $proc = [System.Diagnostics.Process]::new()
-    $proc.StartInfo = $psi
-    if (-not $proc.Start()) { throw 'Failed to start child pwsh process.' }
-    $proc.StandardInput.Close()
-    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-    $stderrTask = $proc.StandardError.ReadToEndAsync()
-    if (-not $proc.WaitForExit($TimeoutMs)) {
-        $proc.Kill($true)
-        throw "Child pwsh timed out after ${TimeoutMs}ms (possible interactive prompt hang)."
+    function Remove-IsolatedFixture {
+        param($Fixture)
+        if ($Fixture -and (Test-Path -LiteralPath $Fixture.Base)) {
+            Remove-Item -LiteralPath $Fixture.Base -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
-    return @{
-        ExitCode = $proc.ExitCode
-        StdOut   = $stdoutTask.Result
-        StdErr   = $stderrTask.Result
+
+    function Invoke-IsolatedPwsh {
+        param(
+            [Parameter(Mandatory)][AllowEmptyString()][string[]]$Arguments,
+            [hashtable]$Environment = @{},
+            [int]$TimeoutMs = 30000
+        )
+
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $pwshPath
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.RedirectStandardInput = $true
+        foreach ($arg in $Arguments) { $psi.ArgumentList.Add($arg) }
+        foreach ($k in $Environment.Keys) { $psi.Environment[$k] = [string]$Environment[$k] }
+
+        $proc = [System.Diagnostics.Process]::new()
+        $proc.StartInfo = $psi
+        if (-not $proc.Start()) { throw 'Failed to start child pwsh process.' }
+        $proc.StandardInput.Close()
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit($TimeoutMs)) {
+            $proc.Kill($true)
+            throw "Child pwsh timed out after ${TimeoutMs}ms (possible interactive prompt hang)."
+        }
+        return @{
+            ExitCode = $proc.ExitCode
+            StdOut   = $stdoutTask.Result
+            StdErr   = $stderrTask.Result
+        }
     }
 }
 

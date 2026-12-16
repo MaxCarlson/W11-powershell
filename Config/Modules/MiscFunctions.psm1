@@ -29,9 +29,8 @@ function _ { Start-Process powershell -Verb runAs -ArgumentList ($args -join ' '
 Remove-Item Alias:ag -ErrorAction SilentlyContinue
 Remove-Item Function:ag -ErrorAction SilentlyContinue
 
-# Ensure PowerShell built-in gcb/scb aliases do not shadow Python clipboard entry points
-Remove-Item Alias:gcb -ErrorAction SilentlyContinue
-Remove-Item Alias:scb -ErrorAction SilentlyContinue
+# gcb/scb alias ownership is decided only by Update-ClipboardAliasOwnership in Profiles\CustomProfile.ps1:
+# a blanket removal here (module import reaches global scope) deleted user-defined aliases.
 
 function aliasGrepFunction {
     param(
