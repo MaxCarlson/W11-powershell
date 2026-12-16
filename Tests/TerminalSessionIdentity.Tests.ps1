@@ -1,39 +1,42 @@
-$ErrorActionPreference = 'Stop'
+# Pester 5 runs file-level code only during discovery; setup must live in BeforeAll to be visible in It blocks.
+BeforeAll {
+    $ErrorActionPreference = 'Stop'
 
-$repoRoot = Split-Path $PSScriptRoot -Parent
-$helperPath = Join-Path $repoRoot 'Profiles\Initialize-TerminalSessionIdentity.ps1'
-$profilePath = Join-Path $repoRoot 'Profiles\CustomProfile.ps1'
-$pwshPath = (Get-Process -Id $PID).Path
+    $repoRoot = Split-Path $PSScriptRoot -Parent
+    $helperPath = Join-Path $repoRoot 'Profiles\Initialize-TerminalSessionIdentity.ps1'
+    $profilePath = Join-Path $repoRoot 'Profiles\CustomProfile.ps1'
+    $pwshPath = (Get-Process -Id $PID).Path
 
-function Assert-True {
-    param([bool]$Condition, [string]$Message)
-    if (-not $Condition) { throw $Message }
-}
-
-function Invoke-PwshJson {
-    param([Parameter(Mandatory)][string]$Code, [hashtable]$Environment = @{})
-
-    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
-    $startInfo.FileName = $pwshPath
-    $startInfo.UseShellExecute = $false
-    $startInfo.RedirectStandardOutput = $true
-    $startInfo.RedirectStandardError = $true
-    $startInfo.ArgumentList.Add('-NoLogo')
-    $startInfo.ArgumentList.Add('-NoProfile')
-    $startInfo.ArgumentList.Add('-Command')
-    $startInfo.ArgumentList.Add($Code)
-    foreach ($key in $Environment.Keys) { $startInfo.Environment[$key] = [string]$Environment[$key] }
-
-    $process = [System.Diagnostics.Process]::new()
-    $process.StartInfo = $startInfo
-    if (-not $process.Start()) { throw 'Could not start disposable pwsh process.' }
-    $stdout = $process.StandardOutput.ReadToEnd()
-    $stderr = $process.StandardError.ReadToEnd()
-    $process.WaitForExit()
-    if ($process.ExitCode -ne 0) {
-        throw "Disposable pwsh exited $($process.ExitCode): $stderr`n$stdout"
+    function Assert-True {
+        param([bool]$Condition, [string]$Message)
+        if (-not $Condition) { throw $Message }
     }
-    return ($stdout | ConvertFrom-Json)
+
+    function Invoke-PwshJson {
+        param([Parameter(Mandatory)][string]$Code, [hashtable]$Environment = @{})
+
+        $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+        $startInfo.FileName = $pwshPath
+        $startInfo.UseShellExecute = $false
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        $startInfo.ArgumentList.Add('-NoLogo')
+        $startInfo.ArgumentList.Add('-NoProfile')
+        $startInfo.ArgumentList.Add('-Command')
+        $startInfo.ArgumentList.Add($Code)
+        foreach ($key in $Environment.Keys) { $startInfo.Environment[$key] = [string]$Environment[$key] }
+
+        $process = [System.Diagnostics.Process]::new()
+        $process.StartInfo = $startInfo
+        if (-not $process.Start()) { throw 'Could not start disposable pwsh process.' }
+        $stdout = $process.StandardOutput.ReadToEnd()
+        $stderr = $process.StandardError.ReadToEnd()
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) {
+            throw "Disposable pwsh exited $($process.ExitCode): $stderr`n$stdout"
+        }
+        return ($stdout | ConvertFrom-Json)
+    }
 }
 
 Describe 'Terminal session identity' {
