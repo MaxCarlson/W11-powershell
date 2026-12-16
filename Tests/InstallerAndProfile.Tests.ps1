@@ -44,7 +44,7 @@ function Remove-IsolatedFixture {
 
 function Invoke-IsolatedPwsh {
     param(
-        [Parameter(Mandatory)][string[]]$Arguments,
+        [Parameter(Mandatory)][AllowEmptyString()][string[]]$Arguments,
         [hashtable]$Environment = @{},
         [int]$TimeoutMs = 30000
     )
@@ -260,7 +260,7 @@ Describe 'W11-powershell installer and profile contract' {
                 PATH         = "$binDir;$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
             }
 
-            # 1) Non-interactive -Command session loading CustomProfile: gcb/scb must resolve to .cmd launchers, not aliases
+            # 1) Non-interactive -Command session loading CustomProfile: gcb/scb on PATH resolve to .cmd launchers
             $cmdCode = @"
 . '$cpLit'
 foreach (`$c in 'c2c','rwc','otc','gcb','scb','zip-for-llms') {
@@ -274,18 +274,84 @@ Write-Output 'OK'
             $res1 = Invoke-IsolatedPwsh -Arguments @('-NoProfile', '-Command', $cmdCode) -Environment $envMap
             Assert-Equal 0 $res1.ExitCode "Command resolution failed: $($res1.StdErr)`n$($res1.StdOut)"
 
-            # 2) Interactive-mode simulation (MAX_FORCE_INTERACTIVE_PWSH=1)
-            $envMap['MAX_FORCE_INTERACTIVE_PWSH'] = '1'
+            # 1b) Launcher exists in ~/.local/bin on disk, but directory is NOT on PATH in automation shell:
+            # CustomProfile must NOT remove native gcb/scb fallback aliases.
+            $notOnPathEnv = @{
+                USERPROFILE  = $fx.Home
+                HOME         = $fx.Home
+                LOCALAPPDATA = $fx.LocalAppData
+                PWSH_REPO    = $repoRoot
+                PATH         = "$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+            }
+            $notOnPathCode = @"
+. '$cpLit'
+`$gcb = Get-Command gcb -ErrorAction Stop | Select-Object -First 1
+`$scb = Get-Command scb -ErrorAction Stop | Select-Object -First 1
+if (`$gcb.CommandType -ne 'Alias' -or `$gcb.Definition -ne 'Get-Clipboard') { throw "Off-PATH launcher broke gcb fallback: `$(`$gcb.CommandType) `$(`$gcb.Definition)" }
+if (`$scb.CommandType -ne 'Alias' -or `$scb.Definition -ne 'Set-Clipboard') { throw "Off-PATH launcher broke scb fallback: `$(`$scb.CommandType) `$(`$scb.Definition)" }
+Write-Output 'OK'
+"@
+            $resNotOnPath = Invoke-IsolatedPwsh -Arguments @('-NoProfile', '-Command', $notOnPathCode) -Environment $notOnPathEnv
+            Assert-Equal 0 $resNotOnPath.ExitCode "Off-PATH automation check failed: $($resNotOnPath.StdErr)`n$($resNotOnPath.StdOut)"
+
+            # 1c) Unrelated user-defined custom alias must NOT be removed even when launcher is on PATH
+            $customAliasCode = @"
+function global:My-CustomClip { 'custom-clip' }
+Set-Alias -Name gcb -Value My-CustomClip -Scope Global
+. '$cpLit'
+`$g = Get-Command gcb -ErrorAction Stop | Select-Object -First 1
+if (`$g.CommandType -ne 'Alias' -or `$g.Definition -ne 'My-CustomClip') { throw "User-defined gcb alias was overwritten: `$(`$g.CommandType) `$(`$g.Definition)" }
+Write-Output 'OK'
+"@
+            $resCustomAlias = Invoke-IsolatedPwsh -Arguments @('-NoProfile', '-Command', $customAliasCode) -Environment $envMap
+            Assert-Equal 0 $resCustomAlias.ExitCode "User-defined alias preservation failed: $($resCustomAlias.StdErr)`n$($resCustomAlias.StdOut)"
+
+            # 1d) DevEnv + W11 profile blocks load in either order and resolve launchers on PATH
+            $devEnvProfileBlock = @"
+`$__devEnvBin = Join-Path `$HOME '.local\bin'
+if (Test-Path -LiteralPath `$__devEnvBin -PathType Container) {
+    Remove-Item -Path Alias:gcb, Alias:scb -Force -ErrorAction SilentlyContinue
+    `$__pathParts = @(`$env:PATH -split ';' | Where-Object { `$_ })
+    if (-not (`$__pathParts | Where-Object { [StringComparer]::OrdinalIgnoreCase.Equals(`$_, `$__devEnvBin) })) {
+        `$env:PATH = "`$__devEnvBin;`$env:PATH"
+    }
+}
+"@
+            $orderDevFirst = "$devEnvProfileBlock`r`n. '$cpLit'`r`n" + @'
+foreach ($c in 'gcb','scb') {
+    $g = Get-Command $c -ErrorAction Stop | Select-Object -First 1
+    if ($g.CommandType -ne 'Application') { throw "DevEnv-then-W11 failed for $c" }
+}
+Write-Output 'OK'
+'@
+            $orderW11First = ". '$cpLit'`r`n$devEnvProfileBlock`r`n" + @'
+foreach ($c in 'gcb','scb') {
+    $g = Get-Command $c -ErrorAction Stop | Select-Object -First 1
+    if ($g.CommandType -ne 'Application') { throw "W11-then-DevEnv failed for $c" }
+}
+Write-Output 'OK'
+'@
+            $resOrder1 = Invoke-IsolatedPwsh -Arguments @('-NoProfile', '-Command', $orderDevFirst) -Environment $notOnPathEnv
+            Assert-Equal 0 $resOrder1.ExitCode "DevEnv-then-W11 order failed: $($resOrder1.StdErr)`n$($resOrder1.StdOut)"
+            $resOrder2 = Invoke-IsolatedPwsh -Arguments @('-NoProfile', '-Command', $orderW11First) -Environment $notOnPathEnv
+            Assert-Equal 0 $resOrder2.ExitCode "W11-then-DevEnv order failed: $($resOrder2.StdErr)`n$($resOrder2.StdOut)"
+
+            # 2) Interactive-mode simulation (MAX_FORCE_INTERACTIVE_PWSH=1), even when PATH starts without ~/.local/bin
+            $interactiveEnv = @{}
+            foreach ($k in $notOnPathEnv.Keys) { $interactiveEnv[$k] = $notOnPathEnv[$k] }
+            $interactiveEnv['MAX_FORCE_INTERACTIVE_PWSH'] = '1'
             $expectedObsidian = ((Join-Path $fx.Home 'Documents\Obsidian-Vault') + '\').Replace("'", "''")
             $interactiveCode = @"
 . '$cpLit'
 if (`$global:OBSIDIAN -ne '$expectedObsidian') { throw "Unexpected OBSIDIAN path: `$global:OBSIDIAN (expected '$expectedObsidian')" }
-if (Get-Command gcb -ErrorAction SilentlyContinue | Where-Object { `$_.CommandType -eq 'Alias' }) { throw 'gcb alias still shadows launcher' }
-if (Get-Command scb -ErrorAction SilentlyContinue | Where-Object { `$_.CommandType -eq 'Alias' }) { throw 'scb alias still shadows launcher' }
+`$gcb = Get-Command gcb -ErrorAction Stop | Select-Object -First 1
+`$scb = Get-Command scb -ErrorAction Stop | Select-Object -First 1
+if (`$gcb.CommandType -ne 'Application' -or `$gcb.Source -ne (Join-Path '$binLit' 'gcb.cmd')) { throw "Interactive gcb did not resolve to launcher: `$(`$gcb.CommandType) `$(`$gcb.Source)" }
+if (`$scb.CommandType -ne 'Application' -or `$scb.Source -ne (Join-Path '$binLit' 'scb.cmd')) { throw "Interactive scb did not resolve to launcher: `$(`$scb.CommandType) `$(`$scb.Source)" }
 if (([System.Management.Automation.PSTypeName]'Win32').Type) { throw 'Win32 Add-Type compiled outside tmux' }
 Write-Output 'OK'
 "@
-            $res2 = Invoke-IsolatedPwsh -Arguments @('-NoProfile', '-Command', $interactiveCode) -Environment $envMap
+            $res2 = Invoke-IsolatedPwsh -Arguments @('-NoProfile', '-Command', $interactiveCode) -Environment $interactiveEnv
             Assert-Equal 0 $res2.ExitCode "Interactive profile simulation failed: $($res2.StdErr)`n$($res2.StdOut)"
 
             # 3) Partial installation (launchers absent): native gcb/scb aliases must remain intact
@@ -328,5 +394,108 @@ Write-Output 'OK'
         Assert-True ($raw.Contains('$installedPackagesDir = Join-Path $PSScriptRoot "InstalledPackages"')) 'Install-Packages.ps1 must separate InstalledPackages root from Lists'
         Assert-True ($raw.Contains("Join-Path `$installedPackagesDir 'package-catalog.json'")) 'package-catalog.json must resolve from InstalledPackages'
         Assert-True ($raw.Contains("Join-Path `$installedPackagesDir 'selected.packages.txt'")) 'selected.packages.txt must resolve from InstalledPackages'
+    }
+
+    It 'migrates legacy v1 bootstrap alongside DevEnv without duplication and refuses ambiguous legacy blocks' {
+        $fx = New-IsolatedFixture 'legacy-devenv'
+        try {
+            & $bootstrapScript -Action Install -ProfilePaths @($fx.ProfilePath) -BackupDir $fx.BackupDir -LegacyBackupDir '' -Apply | Out-Null
+            $v1 = (Get-Content -LiteralPath $fx.ProfilePath -Raw) -replace "(?m)^# w11-powershell (begin|end)\r?\n", ''
+            $devEnvBlock = @(
+                '# dev-environment begin'
+                '$env:DEV_ENV_MARKER = "keep-me"'
+                '# dev-environment end'
+            ) -join "`r`n"
+            $userTop = '$env:USER_TOP = "before-legacy"'
+            $combined = "$userTop`r`n$v1`r`n$devEnvBlock`r`n"
+            [System.IO.File]::WriteAllText($fx.ProfilePath, $combined, [System.Text.UTF8Encoding]::new($false))
+
+            # Verify must report LegacyUnmarkedBootstrap (non-zero)
+            $verifyLegacy = Invoke-IsolatedPwsh -Arguments @('-NoProfile', '-File', $bootstrapScript, '-Action', 'Verify', '-ProfilePaths', $fx.ProfilePath, '-RepoRoot', $repoRoot)
+            Assert-True ($verifyLegacy.ExitCode -ne 0) 'Verify on unmarked legacy bootstrap must exit non-zero'
+
+            # Install upgrades in-place without duplicating CustomProfile dot-source and preserves DevEnv + user lines
+            $mig = & $bootstrapScript -Action Install -ProfilePaths @($fx.ProfilePath) -BackupDir $fx.BackupDir -LegacyBackupDir '' -Apply -PassThru
+            Assert-Equal 'Installed' $mig[0].Status 'Legacy bootstrap alongside DevEnv should migrate cleanly'
+            $after = Get-Content -LiteralPath $fx.ProfilePath -Raw
+            Assert-True ($after.Contains($userTop)) 'User line lost during legacy migration'
+            Assert-True ($after.Contains('# dev-environment begin') -and $after.Contains('# dev-environment end')) 'DevEnv block lost during legacy migration'
+            Assert-Equal 1 ([regex]::Matches($after, '\.\s+\$script:__w11CustomProfile').Count) 'Legacy migration must not leave duplicate bootstrap dot-sources'
+
+            $verifyUpgraded = & $bootstrapScript -Action Verify -ProfilePaths @($fx.ProfilePath) -RepoRoot $repoRoot -PassThru
+            Assert-Equal 'ValidBootstrap' $verifyUpgraded[0].Status 'Verify should succeed after legacy migration'
+
+            # Ambiguous (edited/truncated) legacy bootstrap must fail closed without deletion
+            $ambiguous = "$userTop`r`n# W11-POWERSHELL DURABLE BOOTSTRAP PROFILE v1`r`n`$script:__w11Candidates = @('D:\custom')`r`n# edited without full body`r`n$devEnvBlock`r`n"
+            [System.IO.File]::WriteAllText($fx.ProfilePath, $ambiguous, [System.Text.UTF8Encoding]::new($false))
+            $ambInstall = Invoke-IsolatedPwsh -Arguments @('-NoProfile', '-File', $bootstrapScript, '-Action', 'Install', '-ProfilePaths', $fx.ProfilePath, '-BackupDir', $fx.BackupDir, '-LegacyBackupDir', '', '-Apply')
+            Assert-True ($ambInstall.ExitCode -ne 0) 'Ambiguous legacy Install must fail closed'
+            Assert-Equal $ambiguous (Get-Content -LiteralPath $fx.ProfilePath -Raw) 'Ambiguous legacy profile must remain untouched on Install'
+
+            $ambUninstall = Invoke-IsolatedPwsh -Arguments @('-NoProfile', '-File', $bootstrapScript, '-Action', 'Uninstall', '-ProfilePaths', $fx.ProfilePath, '-BackupDir', $fx.BackupDir, '-LegacyBackupDir', '', '-Apply')
+            Assert-True ($ambUninstall.ExitCode -ne 0) 'Ambiguous legacy Uninstall must fail closed'
+            Assert-Equal $ambiguous (Get-Content -LiteralPath $fx.ProfilePath -Raw) 'Ambiguous legacy profile must remain untouched on Uninstall'
+        } finally {
+            Remove-IsolatedFixture $fx
+        }
+    }
+
+    It 'scopes backups per target without same-second overwrites and guards whole-file rollback against subsequent edits' {
+        $fx = New-IsolatedFixture 'backup-identity'
+        try {
+            $ps7Profile = Join-Path $fx.Home 'Documents\PowerShell\Microsoft.PowerShell_profile.ps1'
+            $ps51Profile = Join-Path $fx.Home 'Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1'
+            New-Item -ItemType Directory -Path (Split-Path $ps7Profile -Parent), (Split-Path $ps51Profile -Parent) -Force | Out-Null
+
+            [System.IO.File]::WriteAllText($ps7Profile, "`$env:PROFILE_KIND = 'ps7-orig'`r`n", [System.Text.UTF8Encoding]::new($false))
+            [System.IO.File]::WriteAllText($ps51Profile, "`$env:PROFILE_KIND = 'ps51-orig'`r`n", [System.Text.UTF8Encoding]::new($false))
+
+            # Install both targets in one invocation (same second, identical leaf filename)
+            $inst = & $bootstrapScript -Action Install -ProfilePaths @($ps7Profile, $ps51Profile) -BackupDir $fx.BackupDir -LegacyBackupDir '' -Apply -PassThru
+            Assert-Equal 2 $inst.Count 'Both targets should install'
+            Assert-True ($inst[0].BackupPath -ne $inst[1].BackupPath) 'PS 7 and PS 5.1 backups must not collide'
+            Assert-True ((Get-Content -LiteralPath $inst[0].BackupPath -Raw).Contains('ps7-orig')) 'PS 7 backup lost original content'
+            Assert-True ((Get-Content -LiteralPath $inst[1].BackupPath -Raw).Contains('ps51-orig')) 'PS 5.1 backup lost original content'
+
+            # Multiple backups on the SAME target within the same second remain distinct
+            $un7 = & $bootstrapScript -Action Uninstall -ProfilePaths @($ps7Profile) -BackupDir $fx.BackupDir -LegacyBackupDir '' -Apply -PassThru
+            Assert-True ($un7[0].BackupPath -ne $inst[0].BackupPath) 'Same-second repeat backup must not overwrite previous backup'
+
+            # Subsequent DevEnv/user edit after backup: Rollback refuses destructive whole-file overwrite without -Force
+            $laterDevEnv = "# dev-environment begin`r`n`$env:DEV_AFTER = 1`r`n# dev-environment end`r`n"
+            [System.IO.File]::WriteAllText($ps7Profile, ((Get-Content -LiteralPath $ps7Profile -Raw) + $laterDevEnv), [System.Text.UTF8Encoding]::new($false))
+            $safeDeny = Invoke-IsolatedPwsh -Arguments @('-NoProfile', '-File', $bootstrapScript, '-Action', 'Rollback', '-ProfilePaths', $ps7Profile, '-BackupDir', $fx.BackupDir, '-LegacyBackupDir', '', '-Apply')
+            Assert-True ($safeDeny.ExitCode -ne 0) 'Rollback without -Force must refuse overwriting subsequent changes'
+            Assert-True ((Get-Content -LiteralPath $ps7Profile -Raw).Contains('# dev-environment begin')) 'Denied rollback modified profile'
+
+            # Explicit -Force whole-file rollback creates a pre-rollback backup and restores the PS 7 backup (not PS 5.1)
+            $rb7Force = & $bootstrapScript -Action Rollback -ProfilePaths @($ps7Profile) -BackupDir $fx.BackupDir -LegacyBackupDir '' -Apply -Force -PassThru
+            Assert-Equal 'RolledBack' $rb7Force[0].Status 'Forced rollback should succeed'
+            $restored7 = Get-Content -LiteralPath $ps7Profile -Raw
+            Assert-True ($restored7.Contains('ps7-orig') -and -not $restored7.Contains('ps51-orig')) 'Rollback selected wrong target backup for PS 7'
+
+            # PS 5.1 rollback restores PS 5.1 original (even after PS 7 backups exist in BackupDir)
+            # Clear post-install Uninstall backup not needed here; PS 5.1 outside lines match $inst[1].BackupPath
+            $rb51 = & $bootstrapScript -Action Rollback -ProfilePaths @($ps51Profile) -BackupDir $fx.BackupDir -LegacyBackupDir '' -Apply -PassThru
+            Assert-Equal 'RolledBack' $rb51[0].Status 'PS 5.1 rollback should select PS 5.1 backup cleanly'
+            $restored51 = Get-Content -LiteralPath $ps51Profile -Raw
+            Assert-True ($restored51.Contains('ps51-orig') -and -not $restored51.Contains('ps7-orig')) 'Rollback selected wrong target backup for PS 5.1'
+
+            # Legacy untagged backup compatibility: works for PS 7 when no target-scoped backup exists,
+            # but never auto-selects untagged files for WindowsPowerShell 5.1.
+            $legacyBackupDir = Join-Path $fx.Base 'legacy-backups'
+            $isolatedBackupDir = Join-Path $fx.Base 'empty-modern-backups'
+            New-Item -ItemType Directory -Path $legacyBackupDir, $isolatedBackupDir -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $legacyBackupDir '2025-01-01_12-00-00-Microsoft.PowerShell_profile.ps1') -Value "`$env:LEGACY = 'ps7-legacy'`r`n" -Encoding utf8 -NoNewline
+
+            $rbLegacy51 = Invoke-IsolatedPwsh -Arguments @('-NoProfile', '-File', $bootstrapScript, '-Action', 'Rollback', '-ProfilePaths', $ps51Profile, '-BackupDir', $isolatedBackupDir, '-LegacyBackupDir', $legacyBackupDir, '-Apply')
+            Assert-True ($rbLegacy51.ExitCode -ne 0) 'PS 5.1 must not auto-consume untagged legacy backups'
+
+            $rbLegacy7 = & $bootstrapScript -Action Rollback -ProfilePaths @($ps7Profile) -BackupDir $isolatedBackupDir -LegacyBackupDir $legacyBackupDir -Apply -Force -PassThru
+            Assert-Equal 'RolledBack' $rbLegacy7[0].Status 'PS 7 should retain legacy untagged backup compatibility'
+            Assert-True ((Get-Content -LiteralPath $ps7Profile -Raw).Contains('ps7-legacy')) 'PS 7 did not restore untagged legacy backup content'
+        } finally {
+            Remove-IsolatedFixture $fx
+        }
     }
 }

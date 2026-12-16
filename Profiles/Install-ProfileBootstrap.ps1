@@ -8,6 +8,9 @@
     in the installed PowerShell profile file(s), preserving surrounding user
     customizations and sibling managed blocks (such as `# dev-environment begin/end`).
     Dry-run by default; pass -Apply to perform filesystem changes.
+    Prefer -Action Uninstall -Apply to remove only the w11-powershell block;
+    -Action Rollback -Apply performs whole-file restoration from a target-specific
+    backup and refuses to overwrite subsequent non-W11/DevEnv changes unless -Force is passed.
 
 .EXAMPLE
     .\Profiles\Install-ProfileBootstrap.ps1
@@ -43,9 +46,13 @@ param(
 
     [string]$BackupDir,
 
+    [string]$LegacyBackupDir = (Join-Path $PSScriptRoot 'ProfileBackup'),
+
     [string]$BackupPath,
 
     [switch]$Apply,
+
+    [switch]$Force,
 
     [switch]$PassThru
 )
@@ -55,7 +62,8 @@ Set-StrictMode -Version Latest
 $script:BlockBegin = '# w11-powershell begin'
 $script:BlockEnd = '# w11-powershell end'
 $script:BootstrapMarker = '# W11-POWERSHELL DURABLE BOOTSTRAP PROFILE v1'
-$script:LegacyBackupDir = Join-Path $PSScriptRoot 'ProfileBackup'
+$script:LegacyBackupDir = $LegacyBackupDir
+$script:ReservedBackupPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 
 if ([string]::IsNullOrWhiteSpace($BackupDir)) {
     if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
@@ -149,12 +157,49 @@ function Split-ProfileLines {
     return @($Text.Replace("`r`n", "`n").TrimEnd("`n") -split "`n")
 }
 
+function Find-ExactSubsequenceIndices {
+    param(
+        [string[]]$Lines,
+        [string[]]$Pattern
+    )
+    $matchesList = [System.Collections.Generic.List[int]]::new()
+    if (-not $Lines -or -not $Pattern -or $Pattern.Count -eq 0 -or $Lines.Count -lt $Pattern.Count) {
+        return @()
+    }
+    $maxStart = $Lines.Count - $Pattern.Count
+    for ($i = 0; $i -le $maxStart; $i++) {
+        $allMatch = $true
+        for ($j = 0; $j -lt $Pattern.Count; $j++) {
+            if ($Lines[$i + $j] -ne $Pattern[$j]) {
+                $allMatch = $false
+                break
+            }
+        }
+        if ($allMatch) {
+            [void]$matchesList.Add($i)
+        }
+    }
+    return $matchesList.ToArray()
+}
+
+function Test-HasLegacyBootstrapIndicators {
+    param([string[]]$Lines)
+    foreach ($line in @($Lines)) {
+        if ($line -match '^\s*#\s*W11-POWERSHELL DURABLE BOOTSTRAP PROFILE\b' -or
+            $line -match '\$script:__w11(?:Candidates|CustomProfile)\b') {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Inspect-ManagedBlock {
     param([string]$Text)
 
     $lines = @(Split-ProfileLines -Text $Text)
     $beginIndices = [System.Collections.Generic.List[int]]::new()
     $endIndices = [System.Collections.Generic.List[int]]::new()
+    $expectedInner = Get-BootstrapBodyLines
 
     for ($i = 0; $i -lt $lines.Count; $i++) {
         if ($lines[$i] -eq $script:BlockBegin) {
@@ -165,6 +210,40 @@ function Inspect-ManagedBlock {
     }
 
     if ($beginIndices.Count -eq 0 -and $endIndices.Count -eq 0) {
+        $legacyStarts = @(Find-ExactSubsequenceIndices -Lines $lines -Pattern $expectedInner)
+        if ($legacyStarts.Count -eq 1) {
+            $start = $legacyStarts[0]
+            $stop = $start + $expectedInner.Count - 1
+            $outsideLines = @()
+            if ($start -gt 0) {
+                $outsideLines += @($lines[0..($start - 1)])
+            }
+            if ($stop -lt ($lines.Count - 1)) {
+                $outsideLines += @($lines[($stop + 1)..($lines.Count - 1)])
+            }
+            if (Test-HasLegacyBootstrapIndicators -Lines $outsideLines) {
+                return [pscustomobject]@{
+                    State      = 'AmbiguousLegacy'
+                    Lines      = $lines
+                    BeginIndex = -1
+                    EndIndex   = -1
+                }
+            }
+            return [pscustomobject]@{
+                State      = 'LegacyUnmarked'
+                Lines      = $lines
+                BeginIndex = $start
+                EndIndex   = $stop
+            }
+        }
+        if ($legacyStarts.Count -gt 1 -or (Test-HasLegacyBootstrapIndicators -Lines $lines)) {
+            return [pscustomobject]@{
+                State      = 'AmbiguousLegacy'
+                Lines      = $lines
+                BeginIndex = -1
+                EndIndex   = -1
+            }
+        }
         return [pscustomobject]@{
             State      = 'Absent'
             Lines      = $lines
@@ -184,12 +263,27 @@ function Inspect-ManagedBlock {
 
     $start = $beginIndices[0]
     $stop = $endIndices[0]
+    $outsideLines = @()
+    if ($start -gt 0) {
+        $outsideLines += @($lines[0..($start - 1)])
+    }
+    if ($stop -lt ($lines.Count - 1)) {
+        $outsideLines += @($lines[($stop + 1)..($lines.Count - 1)])
+    }
+    if (Test-HasLegacyBootstrapIndicators -Lines $outsideLines) {
+        return [pscustomobject]@{
+            State      = 'AmbiguousLegacy'
+            Lines      = $lines
+            BeginIndex = -1
+            EndIndex   = -1
+        }
+    }
+
     $inner = if (($stop - $start) -gt 1) {
         @($lines[($start + 1)..($stop - 1)])
     } else {
         @()
     }
-    $expectedInner = Get-BootstrapBodyLines
     $matchesExpected = ($inner.Count -eq $expectedInner.Count) -and (($inner -join "`n") -eq ($expectedInner -join "`n"))
 
     return [pscustomobject]@{
@@ -198,6 +292,46 @@ function Inspect-ManagedBlock {
         BeginIndex = $start
         EndIndex   = $stop
     }
+}
+
+function Get-SurroundingLineSlices {
+    param(
+        [AllowEmptyCollection()][string[]]$Lines,
+        [int]$StartIndex,
+        [int]$EndIndex
+    )
+    $before = [System.Collections.Generic.List[string]]::new()
+    $after = [System.Collections.Generic.List[string]]::new()
+    if ($Lines -and $StartIndex -gt 0) {
+        for ($i = 0; $i -lt $StartIndex; $i++) {
+            [void]$before.Add([string]$Lines[$i])
+        }
+    }
+    if ($Lines -and $EndIndex -ge 0 -and $EndIndex -lt ($Lines.Count - 1)) {
+        for ($i = $EndIndex + 1; $i -lt $Lines.Count; $i++) {
+            [void]$after.Add([string]$Lines[$i])
+        }
+    }
+    return @{
+        Before = $before
+        After  = $after
+    }
+}
+
+function Get-NonW11ProfileSignature {
+    param([string]$Text)
+    $insp = Inspect-ManagedBlock -Text $Text
+    $outside = [System.Collections.Generic.List[string]]::new()
+    if ($insp.State -in @('Current', 'Outdated', 'LegacyUnmarked')) {
+        $slices = Get-SurroundingLineSlices -Lines $insp.Lines -StartIndex $insp.BeginIndex -EndIndex $insp.EndIndex
+        $outside.AddRange($slices.Before)
+        $outside.AddRange($slices.After)
+    } else {
+        foreach ($line in @($insp.Lines)) {
+            [void]$outside.Add([string]$line)
+        }
+    }
+    return ((@($outside | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) -join "`n")
 }
 
 function Test-ProfilePathSafe {
@@ -216,6 +350,19 @@ function Test-ProfilePathSafe {
     return $true
 }
 
+function Get-ProfileTargetId {
+    param([Parameter(Mandatory)][string]$TargetPath)
+    $full = [System.IO.Path]::GetFullPath($TargetPath).ToLowerInvariant()
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($full)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashBytes = $sha.ComputeHash($bytes)
+    } finally {
+        $sha.Dispose()
+    }
+    return (([System.BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant().Substring(0, 12))
+}
+
 function New-TimestampedBackupPath {
     param(
         [Parameter(Mandatory)][string]$TargetPath,
@@ -223,43 +370,95 @@ function New-TimestampedBackupPath {
     )
 
     $leaf = Split-Path -Path $TargetPath -Leaf
-    $stamp = (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss')
-    return (Join-Path $Directory "$stamp-$leaf")
+    $targetId = Get-ProfileTargetId -TargetPath $TargetPath
+    $stamp = (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss-fff')
+    $seq = 1
+    while ($true) {
+        $seqStr = '{0:D2}' -f $seq
+        $candidate = Join-Path $Directory "$stamp-$targetId-$seqStr-$leaf"
+        if (-not (Test-Path -LiteralPath $candidate) -and -not $script:ReservedBackupPaths.Contains($candidate)) {
+            [void]$script:ReservedBackupPaths.Add($candidate)
+            return $candidate
+        }
+        $seq++
+    }
 }
 
 function Find-LatestBackup {
     param(
         [Parameter(Mandatory)][string]$TargetPath,
-        [Parameter(Mandatory)][string[]]$Directories
+        [Parameter(Mandatory)][string]$PrimaryDir,
+        [string]$LegacyDir
     )
 
     $leaf = Split-Path -Path $TargetPath -Leaf
-    $candidates = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
-    foreach ($dir in $Directories) {
+    $targetId = Get-ProfileTargetId -TargetPath $TargetPath
+
+    $scopedCandidates = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
+    foreach ($dir in @($PrimaryDir, $LegacyDir)) {
         if (-not [string]::IsNullOrWhiteSpace($dir) -and (Test-Path -LiteralPath $dir -PathType Container)) {
-            Get-ChildItem -LiteralPath $dir -Filter "*-$leaf" -File -ErrorAction SilentlyContinue |
-                ForEach-Object { $candidates.Add($_) }
+            Get-ChildItem -LiteralPath $dir -Filter "*-$targetId-*-$leaf" -File -ErrorAction SilentlyContinue |
+                ForEach-Object { $scopedCandidates.Add($_) }
         }
     }
-    return ($candidates | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
+    if ($scopedCandidates.Count -gt 0) {
+        return ($scopedCandidates | Sort-Object Name, LastWriteTimeUtc -Descending | Select-Object -First 1)
+    }
+
+    # Legacy untagged backups (yyyy-MM-dd_HH-mm-ss-<leaf>) have no target path hash.
+    # Never auto-match them for WindowsPowerShell 5.1 profiles, and only search
+    # LegacyDir for standard PowerShell 7 profile paths unless explicit -BackupPath is passed.
+    $fullTarget = [System.IO.Path]::GetFullPath($TargetPath)
+    if ($fullTarget -match '(?i)[\\/]WindowsPowerShell[\\/]') {
+        return $null
+    }
+
+    $legacyRegex = '^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}-' + [regex]::Escape($leaf) + '$'
+    $legacyDirs = [System.Collections.Generic.List[string]]::new()
+    if (-not [string]::IsNullOrWhiteSpace($PrimaryDir)) {
+        [void]$legacyDirs.Add($PrimaryDir)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($LegacyDir) -and ($fullTarget -match '(?i)[\\/]PowerShell[\\/]Microsoft\.PowerShell_profile\.ps1$')) {
+        [void]$legacyDirs.Add($LegacyDir)
+    }
+
+    $legacyCandidates = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
+    foreach ($dir in $legacyDirs) {
+        if (Test-Path -LiteralPath $dir -PathType Container) {
+            Get-ChildItem -LiteralPath $dir -Filter "*-$leaf" -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match $legacyRegex } |
+                ForEach-Object { $legacyCandidates.Add($_) }
+        }
+    }
+    if ($legacyCandidates.Count -gt 0) {
+        $chosen = $legacyCandidates | Sort-Object Name, LastWriteTimeUtc -Descending | Select-Object -First 1
+        Write-Warning "Selecting untagged legacy backup '$($chosen.FullName)' without target path metadata."
+        return $chosen
+    }
+    return $null
 }
 
 function Format-JoinedLines {
     param(
-        [string[]]$Lines,
+        [AllowEmptyCollection()][string[]]$Lines,
         [string]$Newline = "`r`n"
     )
-    $cleaned = @($Lines)
+    $cleaned = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in @($Lines)) {
+        if ($null -ne $line) {
+            [void]$cleaned.Add([string]$line)
+        }
+    }
     while ($cleaned.Count -gt 0 -and [string]::IsNullOrEmpty($cleaned[0])) {
-        $cleaned = if ($cleaned.Count -gt 1) { @($cleaned[1..($cleaned.Count - 1)]) } else { @() }
+        $cleaned.RemoveAt(0)
     }
     while ($cleaned.Count -gt 0 -and [string]::IsNullOrEmpty($cleaned[$cleaned.Count - 1])) {
-        $cleaned = if ($cleaned.Count -gt 1) { @($cleaned[0..($cleaned.Count - 2)]) } else { @() }
+        $cleaned.RemoveAt($cleaned.Count - 1)
     }
     if ($cleaned.Count -eq 0) {
         return ''
     }
-    return ($cleaned -join $Newline) + $Newline
+    return ($cleaned.ToArray() -join $Newline) + $Newline
 }
 
 $expectedBody = (Get-BootstrapBodyLines) -join "`n"
@@ -301,6 +500,10 @@ foreach ($targetPath in $targets) {
             'Missing'
         } elseif ($inspection.State -eq 'Malformed') {
             'MalformedBlock'
+        } elseif ($inspection.State -eq 'AmbiguousLegacy') {
+            'AmbiguousLegacyBootstrap'
+        } elseif ($inspection.State -eq 'LegacyUnmarked') {
+            'LegacyUnmarkedBootstrap'
         } elseif ($inspection.State -eq 'Current' -and $repoExists) {
             'ValidBootstrap'
         } elseif ($inspection.State -eq 'Current') {
@@ -336,6 +539,19 @@ foreach ($targetPath in $targets) {
             continue
         }
 
+        if ($inspection.State -eq 'AmbiguousLegacy') {
+            Write-Error "Existing legacy W11-powershell bootstrap in '$targetPath' is partial, modified, or duplicated; refusing migration to prevent duplication or data loss."
+            $actionFailed = $true
+            $results.Add([pscustomobject]@{
+                Action      = 'Install'
+                ProfilePath = $targetPath
+                Status      = 'AmbiguousLegacyBootstrap'
+                Applied     = $false
+                BackupPath  = $null
+            })
+            continue
+        }
+
         if ($inspection.State -eq 'Current') {
             Write-Host "[OK] Already up-to-date bootstrap: $targetPath" -ForegroundColor Green
             $results.Add([pscustomobject]@{
@@ -349,17 +565,15 @@ foreach ($targetPath in $targets) {
         }
 
         $blockLines = @($script:BlockBegin) + (Get-BootstrapBodyLines) + @($script:BlockEnd)
-        if ($inspection.State -eq 'Outdated') {
-            $before = if ($inspection.BeginIndex -gt 0) { @($inspection.Lines[0..($inspection.BeginIndex - 1)]) } else { @() }
-            $after = if ($inspection.EndIndex -lt ($inspection.Lines.Count - 1)) { @($inspection.Lines[($inspection.EndIndex + 1)..($inspection.Lines.Count - 1)]) } else { @() }
-            $updatedLines = $before + $blockLines + $after
-            $newContent = Format-JoinedLines -Lines $updatedLines -Newline $newline
+        if ($inspection.State -in @('Outdated', 'LegacyUnmarked')) {
+            $slices = Get-SurroundingLineSlices -Lines $inspection.Lines -StartIndex $inspection.BeginIndex -EndIndex $inspection.EndIndex
+            $updatedList = [System.Collections.Generic.List[string]]::new()
+            $updatedList.AddRange($slices.Before)
+            $updatedList.AddRange([string[]]$blockLines)
+            $updatedList.AddRange($slices.After)
+            $newContent = Format-JoinedLines -Lines $updatedList.ToArray() -Newline $newline
         } else {
-            $norm = $rawContent.Replace("`r`n", "`n").TrimEnd()
-            if ($norm -eq $expectedBody) {
-                # Cleanly upgrade legacy unmarked v1 bootstrap in place.
-                $newContent = Get-ManagedBlockText -Newline $newline
-            } elseif ([string]::IsNullOrWhiteSpace($rawContent)) {
+            if ([string]::IsNullOrWhiteSpace($rawContent)) {
                 $newContent = Get-ManagedBlockText -Newline $newline
             } else {
                 # Preserve existing user lines and any sibling managed blocks (e.g. dev-environment).
@@ -434,9 +648,24 @@ foreach ($targetPath in $targets) {
             continue
         }
 
-        $before = if ($inspection.BeginIndex -gt 0) { @($inspection.Lines[0..($inspection.BeginIndex - 1)]) } else { @() }
-        $after = if ($inspection.EndIndex -lt ($inspection.Lines.Count - 1)) { @($inspection.Lines[($inspection.EndIndex + 1)..($inspection.Lines.Count - 1)]) } else { @() }
-        $newContent = Format-JoinedLines -Lines ($before + $after) -Newline $newline
+        if ($inspection.State -eq 'AmbiguousLegacy') {
+            Write-Error "Existing legacy W11-powershell bootstrap in '$targetPath' is ambiguous; refusing automatic removal."
+            $actionFailed = $true
+            $results.Add([pscustomobject]@{
+                Action      = 'Uninstall'
+                ProfilePath = $targetPath
+                Status      = 'AmbiguousLegacyBootstrap'
+                Applied     = $false
+                BackupPath  = $null
+            })
+            continue
+        }
+
+        $slices = Get-SurroundingLineSlices -Lines $inspection.Lines -StartIndex $inspection.BeginIndex -EndIndex $inspection.EndIndex
+        $remainingList = [System.Collections.Generic.List[string]]::new()
+        $remainingList.AddRange($slices.Before)
+        $remainingList.AddRange($slices.After)
+        $newContent = Format-JoinedLines -Lines $remainingList.ToArray() -Newline $newline
         $plannedBackup = New-TimestampedBackupPath -TargetPath $targetPath -Directory $BackupDir
 
         if (-not $Apply) {
@@ -471,7 +700,7 @@ foreach ($targetPath in $targets) {
         $sourceBackup = if ($BackupPath) {
             if (Test-Path -LiteralPath $BackupPath -PathType Leaf) { Get-Item -LiteralPath $BackupPath } else { $null }
         } else {
-            Find-LatestBackup -TargetPath $targetPath -Directories @($BackupDir, $script:LegacyBackupDir)
+            Find-LatestBackup -TargetPath $targetPath -PrimaryDir $BackupDir -LegacyDir $script:LegacyBackupDir
         }
 
         if (-not $sourceBackup) {
@@ -487,8 +716,27 @@ foreach ($targetPath in $targets) {
             continue
         }
 
+        if ($exists) {
+            $backupRaw = Get-Content -LiteralPath $sourceBackup.FullName -Raw -Encoding UTF8
+            if ($null -eq $backupRaw) { $backupRaw = '' }
+            $currentOutside = Get-NonW11ProfileSignature -Text $rawContent
+            $backupOutside = Get-NonW11ProfileSignature -Text $backupRaw
+            if ($currentOutside -ne $backupOutside -and -not $Force) {
+                Write-Error ("Refusing whole-file rollback of '{0}' because content outside the w11-powershell block changed after backup '{1}'. Use '-Action Uninstall -Apply' to remove only the w11-powershell block, or pass '-Force' to restore the entire backup file." -f $targetPath, $sourceBackup.FullName)
+                $actionFailed = $true
+                $results.Add([pscustomobject]@{
+                    Action      = 'Rollback'
+                    ProfilePath = $targetPath
+                    Status      = 'SubsequentChangesDetected'
+                    Applied     = $false
+                    BackupPath  = $sourceBackup.FullName
+                })
+                continue
+            }
+        }
+
         if (-not $Apply) {
-            Write-Host "[DRY-RUN] Would restore '$($sourceBackup.FullName)' -> '$targetPath'" -ForegroundColor Yellow
+            Write-Host "[DRY-RUN] Would restore entire profile from '$($sourceBackup.FullName)' -> '$targetPath'" -ForegroundColor Yellow
             $results.Add([pscustomobject]@{
                 Action      = 'Rollback'
                 ProfilePath = $targetPath
@@ -502,6 +750,14 @@ foreach ($targetPath in $targets) {
         $parentDir = Split-Path -Path $targetPath -Parent
         if (-not (Test-Path -LiteralPath $parentDir -PathType Container)) {
             $null = New-Item -Path $parentDir -ItemType Directory -Force
+        }
+        if ($exists) {
+            if (-not (Test-Path -LiteralPath $BackupDir -PathType Container)) {
+                $null = New-Item -Path $BackupDir -ItemType Directory -Force
+            }
+            $preRollbackBackup = New-TimestampedBackupPath -TargetPath $targetPath -Directory $BackupDir
+            Copy-Item -LiteralPath $targetPath -Destination $preRollbackBackup -Force
+            Write-Host "[BACKUP] Saved pre-rollback profile to: $preRollbackBackup" -ForegroundColor Cyan
         }
         Copy-Item -LiteralPath $sourceBackup.FullName -Destination $targetPath -Force
         Write-Host "[ROLLED BACK] Restored '$($sourceBackup.FullName)' -> '$targetPath'" -ForegroundColor Green

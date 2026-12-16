@@ -109,9 +109,9 @@ Not documented
   .\Profiles\Install-ProfileBootstrap.ps1 -Action Uninstall -Apply
   .\Profiles\Install-ProfileBootstrap.ps1 -Action Rollback -Apply
   ```
-  `Install-ProfileBootstrap.ps1` manages only the `# w11-powershell begin` ... `# w11-powershell end` block, preserving user customizations and sibling managed blocks (such as `# dev-environment begin` / `# dev-environment end`), upgrading unmarked v1 bootstraps cleanly, and failing closed on malformed markers or linked profile targets. Backups are stored under `%LOCALAPPDATA%\W11-powershell\ProfileBackup`.
+  `Install-ProfileBootstrap.ps1` manages only the `# w11-powershell begin` ... `# w11-powershell end` block, preserving user customizations and sibling managed blocks (such as `# dev-environment begin` / `# dev-environment end`), upgrading unambiguous unmarked v1 bootstraps in place even alongside DevEnv blocks, and failing closed on malformed or ambiguous legacy blocks and linked profile targets. Backups are target-path-hashed and millisecond/sequence-uniqued under `%LOCALAPPDATA%\W11-powershell\ProfileBackup`. Prefer `-Action Uninstall -Apply` to remove only the W11 block; `-Action Rollback -Apply` performs whole-file restoration (taking a pre-rollback backup first and refusing to overwrite subsequent non-W11/DevEnv changes unless `-Force` is passed).
 - **Agent instruction links:** `Ensure-AgentLinks.ps1` is opt-in (`-AgentLinkLocations` defaults to `@()`) so `dotfiles`/`local-agent` ownership is respected unless explicitly requested; supports `-NonInteractive` and `-Force`.
-- **Clipboard alias ownership:** `Profiles\CustomProfile.ps1` unshadows `gcb` and `scb` aliases only when launcher executables/scripts are present, preserving native PowerShell `Get-Clipboard`/`Set-Clipboard` aliases on partial installations.
+- **Clipboard alias ownership:** `Profiles\CustomProfile.ps1` unshadows built-in `gcb`/`scb` (`Get-Clipboard`/`Set-Clipboard`) aliases only when the launcher commands actually resolve on the active `PATH`, leaving native fallbacks intact when launchers are absent or off-PATH and preserving any user-defined custom aliases.
 - **Tests (single command):**
   ```powershell
   pwsh -NoProfile -File .\Tests\Run-Tests.ps1

@@ -51,39 +51,38 @@ $script:IsAutomationShell = [bool](
     $script:IsUnsupportedNonSshHost
 )
 
-# Unshadow launcher commands (gcb/scb) from PowerShell's built-in clipboard aliases
-# ONLY when an actual launcher command exists, preserving native Get-Clipboard / Set-Clipboard
-# aliases on partial installations.
-function script:Test-ClipboardLauncherPresent {
-    param([Parameter(Mandatory)][string]$CommandName)
-    $extCmd = Get-Command -Name $CommandName -CommandType Application, ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($extCmd) {
-        return $true
-    }
-    $candidateDirs = @(
-        (Join-Path $HOME '.local\bin'),
-        $(if ($env:SCRIPTS_REPO) { Join-Path $env:SCRIPTS_REPO 'bin' }),
-        $(if ($global:SCRIPTS_REPO) { Join-Path $global:SCRIPTS_REPO 'bin' }),
-        (Join-Path $HOME 'src\scripts\bin'),
-        (Join-Path $HOME 'Repos\scripts\bin')
-    )
-    foreach ($candidateDir in $candidateDirs) {
-        if ([string]::IsNullOrWhiteSpace($candidateDir)) { continue }
-        foreach ($ext in @('.cmd', '.exe', '.bat', '.ps1')) {
-            if (Test-Path -LiteralPath (Join-Path $candidateDir "$CommandName$ext") -PathType Leaf) {
-                return $true
-            }
-        }
-    }
-    return $false
+# Unshadow built-in clipboard aliases (gcb/scb -> Get-Clipboard/Set-Clipboard)
+# ONLY when an actual launcher command resolves on the current PATH,
+# avoiding removing native fallbacks on partial/uninitialized PATHs or user-defined aliases.
+$script:DefaultClipboardAliases = @{
+    gcb = 'Get-Clipboard'
+    scb = 'Set-Clipboard'
 }
 
-foreach ($__clipCmd in @('gcb', 'scb')) {
-    if (Test-ClipboardLauncherPresent -CommandName $__clipCmd) {
-        Remove-Item -Path "Alias:$__clipCmd" -Force -ErrorAction SilentlyContinue
+function script:Test-ClipboardLauncherResolvable {
+    param([Parameter(Mandatory)][string]$CommandName)
+    $extCmd = Get-Command -Name $CommandName -CommandType Application, ExternalScript -ErrorAction SilentlyContinue |
+        Where-Object { -not $_.Source -or (Test-Path -LiteralPath $_.Source -PathType Leaf) } |
+        Select-Object -First 1
+    return [bool]$extCmd
+}
+
+function script:Update-ClipboardAliasOwnership {
+    foreach ($clipCmd in @('gcb', 'scb')) {
+        $alias = Get-Alias -Name $clipCmd -ErrorAction SilentlyContinue
+        if (-not $alias) { continue }
+        $expectedBuiltin = $script:DefaultClipboardAliases[$clipCmd]
+        if (-not [StringComparer]::OrdinalIgnoreCase.Equals([string]$alias.Definition, $expectedBuiltin)) {
+            # Preserve user-defined aliases that do not point at built-in Get-Clipboard / Set-Clipboard.
+            continue
+        }
+        if (Test-ClipboardLauncherResolvable -CommandName $clipCmd) {
+            Remove-Item -Path "Alias:$clipCmd" -Force -ErrorAction SilentlyContinue
+        }
     }
 }
-Remove-Variable -Name __clipCmd -ErrorAction SilentlyContinue
+
+Update-ClipboardAliasOwnership
 
 if ($env:MAX_FORCE_INTERACTIVE_PWSH -eq "1") {
     $script:IsAutomationShell = $false
@@ -238,12 +237,7 @@ $pathsToEnsure = @(
 )
 $pathsToEnsure | ForEach-Object { Add-PathIfMissing $_ }
 
-foreach ($__clipCmd in @('gcb', 'scb')) {
-    if (Test-ClipboardLauncherPresent -CommandName $__clipCmd) {
-        Remove-Item -Path "Alias:$__clipCmd" -Force -ErrorAction SilentlyContinue
-    }
-}
-Remove-Variable -Name __clipCmd -ErrorAction SilentlyContinue
+Update-ClipboardAliasOwnership
 
 if ($script:IsSshSession) {
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
