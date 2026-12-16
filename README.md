@@ -94,8 +94,30 @@ This project includes scripts to manage and log the WSL2 IP address, ensuring th
 ## KDEScripts
 Not documented
 
-## Getting Started
-To get started with the scripts in this repository, clone the repository to your local machine using:
+## Getting Started & Windows Installer Contract
+
+- **Non-admin user setup (unattended by default):**
+  ```powershell
+  pwsh -NoProfile -File .\Setup-NoAdmin.ps1
+  ```
+  Installs/updates the durable `# w11-powershell begin` / `# w11-powershell end` bootstrap block into the resolved PowerShell 7 profile (`MyDocuments\PowerShell\Microsoft.PowerShell_profile.ps1`) and persists `PWSH_REPO`. Optional actions are opt-in (`-InstallTools`, `-TestProfile`, `-AgentLinkLocations`, `-NoPersistEnv`, `-SkipRepoEnv`).
+- **Full admin setup:** `.\Setup.ps1` (supports `-NonInteractive`, `-IncludeWslSetup`, `-AgentLinkLocations`). On PowerShell 7+, bundled `PSReadLine` is reused without calling `PowerShellGet`/`PSReadLine` gallery installs.
+- **Profile ownership, coexistence, and rollback:**
+  ```powershell
+  .\Profiles\Install-ProfileBootstrap.ps1 -Action Install -Apply
+  .\Profiles\Install-ProfileBootstrap.ps1 -Action Verify
+  .\Profiles\Install-ProfileBootstrap.ps1 -Action Uninstall -Apply
+  .\Profiles\Install-ProfileBootstrap.ps1 -Action Rollback -Apply
+  ```
+  `Install-ProfileBootstrap.ps1` manages only the `# w11-powershell begin` ... `# w11-powershell end` block, preserving user customizations and sibling managed blocks (such as `# dev-environment begin` / `# dev-environment end`), upgrading unmarked v1 bootstraps cleanly, and failing closed on malformed markers or linked profile targets. Backups are stored under `%LOCALAPPDATA%\W11-powershell\ProfileBackup`.
+- **Agent instruction links:** `Ensure-AgentLinks.ps1` is opt-in (`-AgentLinkLocations` defaults to `@()`) so `dotfiles`/`local-agent` ownership is respected unless explicitly requested; supports `-NonInteractive` and `-Force`.
+- **Clipboard alias ownership:** `Profiles\CustomProfile.ps1` unshadows `gcb` and `scb` aliases only when launcher executables/scripts are present, preserving native PowerShell `Get-Clipboard`/`Set-Clipboard` aliases on partial installations.
+- **Tests (single command):**
+  ```powershell
+  pwsh -NoProfile -File .\Tests\Run-Tests.ps1
+  ```
+
+To get started with the repository, clone it using:
 ```bash
 git clone https://github.com/MaxCarlson/W11-powershell.git
 ```

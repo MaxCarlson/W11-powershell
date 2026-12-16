@@ -51,6 +51,40 @@ $script:IsAutomationShell = [bool](
     $script:IsUnsupportedNonSshHost
 )
 
+# Unshadow launcher commands (gcb/scb) from PowerShell's built-in clipboard aliases
+# ONLY when an actual launcher command exists, preserving native Get-Clipboard / Set-Clipboard
+# aliases on partial installations.
+function script:Test-ClipboardLauncherPresent {
+    param([Parameter(Mandatory)][string]$CommandName)
+    $extCmd = Get-Command -Name $CommandName -CommandType Application, ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($extCmd) {
+        return $true
+    }
+    $candidateDirs = @(
+        (Join-Path $HOME '.local\bin'),
+        $(if ($env:SCRIPTS_REPO) { Join-Path $env:SCRIPTS_REPO 'bin' }),
+        $(if ($global:SCRIPTS_REPO) { Join-Path $global:SCRIPTS_REPO 'bin' }),
+        (Join-Path $HOME 'src\scripts\bin'),
+        (Join-Path $HOME 'Repos\scripts\bin')
+    )
+    foreach ($candidateDir in $candidateDirs) {
+        if ([string]::IsNullOrWhiteSpace($candidateDir)) { continue }
+        foreach ($ext in @('.cmd', '.exe', '.bat', '.ps1')) {
+            if (Test-Path -LiteralPath (Join-Path $candidateDir "$CommandName$ext") -PathType Leaf) {
+                return $true
+            }
+        }
+    }
+    return $false
+}
+
+foreach ($__clipCmd in @('gcb', 'scb')) {
+    if (Test-ClipboardLauncherPresent -CommandName $__clipCmd) {
+        Remove-Item -Path "Alias:$__clipCmd" -Force -ErrorAction SilentlyContinue
+    }
+}
+Remove-Variable -Name __clipCmd -ErrorAction SilentlyContinue
+
 if ($env:MAX_FORCE_INTERACTIVE_PWSH -eq "1") {
     $script:IsAutomationShell = $false
 }
@@ -204,6 +238,13 @@ $pathsToEnsure = @(
 )
 $pathsToEnsure | ForEach-Object { Add-PathIfMissing $_ }
 
+foreach ($__clipCmd in @('gcb', 'scb')) {
+    if (Test-ClipboardLauncherPresent -CommandName $__clipCmd) {
+        Remove-Item -Path "Alias:$__clipCmd" -Force -ErrorAction SilentlyContinue
+    }
+}
+Remove-Variable -Name __clipCmd -ErrorAction SilentlyContinue
+
 if ($script:IsSshSession) {
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if ($userPath) {
@@ -220,7 +261,19 @@ if ($script:IsSshSession) {
 
 # --- Global Variables ---
 # Legacy variables for backward compatibility
-$global:OBSIDIAN = 'C:\Users\mcarls\Documents\Obsidian-Vault\'
+$__realUserProfile = [Environment]::GetFolderPath('UserProfile')
+if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE) -and
+    -not [string]::IsNullOrWhiteSpace($__realUserProfile) -and
+    -not [StringComparer]::OrdinalIgnoreCase.Equals($env:USERPROFILE.TrimEnd('\'), $__realUserProfile.TrimEnd('\'))) {
+    $__myDocs = Join-Path $env:USERPROFILE 'Documents'
+} else {
+    $__myDocs = [Environment]::GetFolderPath('MyDocuments')
+    if ([string]::IsNullOrWhiteSpace($__myDocs)) {
+        $__myDocs = Join-Path $HOME 'Documents'
+    }
+}
+$global:OBSIDIAN = (Join-Path $__myDocs 'Obsidian-Vault') + '\'
+Remove-Variable -Name __myDocs, __realUserProfile -ErrorAction SilentlyContinue
 $global:SCRIPTS  = $global:PWSH_REPO  # Point to W11-powershell for legacy compat
 
 # --- Utility Functions Defined in Profile ---
@@ -437,12 +490,17 @@ $ModuleLoaderPath              = Join-Path $Global:ProfileModulesPath 'ModuleLoa
 Import-ProfileModule -Path $ModuleLoaderPath -Name 'ModuleLoader' -Critical
 
 # --- Load Other Standard/External Modules ---
-try {
-    Import-Module -Name Microsoft.WinGet.CommandNotFound -ErrorAction Stop
-    Log-Time 'PowerToys CommandNotFound Imported'
-} catch {
-    Write-Warning "Failed to import Microsoft.WinGet.CommandNotFound: $($_.Exception.Message)"
-    Log-Time 'PowerToys Import Failed'
+if ((Get-Command winget -ErrorAction SilentlyContinue) -and (Get-Module -ListAvailable -Name Microsoft.WinGet.CommandNotFound)) {
+    try {
+        Import-Module -Name Microsoft.WinGet.CommandNotFound -ErrorAction Stop
+        Log-Time 'PowerToys CommandNotFound Imported'
+    } catch {
+        Write-Debug "Failed to import Microsoft.WinGet.CommandNotFound: $($_.Exception.Message)" -Channel Warning -Condition $global:DebugProfile
+        Log-Time 'PowerToys Import Failed'
+    }
+} else {
+    Write-Debug "Microsoft.WinGet.CommandNotFound or winget not available, skipping." -Channel Information -Condition $global:DebugProfile
+    Log-Time 'PowerToys CommandNotFound skipped'
 }
 
 if (Get-Command fnm -ErrorAction SilentlyContinue) {
@@ -464,8 +522,10 @@ if (Get-Command fnm -ErrorAction SilentlyContinue) {
 # Enable ANSI / VT100 support for console title updates
 # ~/.config/powershell/Microsoft.PowerShell_profile.ps1
 
-# Enable ANSI / VT100 support for console title updates
-Add-Type -TypeDefinition @"
+# Enable ANSI / VT100 support and tmux pane title passthrough only when running under tmux
+if ($env:TMUX -or ($script:IsSshSession -and $env:TERM -like 'tmux*')) {
+    if (-not ([System.Management.Automation.PSTypeName]'Win32').Type) {
+        Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 public static class Win32 {
@@ -476,20 +536,22 @@ public static class Win32 {
   [DllImport("kernel32.dll")] public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
 }
 "@ -PassThru | Out-Null
+    }
 
-$hOut = [Win32]::GetStdHandle([Win32]::STD_OUTPUT_HANDLE)
-[uint32]$mode = 0
-[Win32]::GetConsoleMode($hOut, [ref]$mode)    | Out-Null
-[Win32]::SetConsoleMode($hOut, $mode -bor [Win32]::ENABLE_VIRTUAL_TERMINAL_PROCESSING) | Out-Null
+    $hOut = [Win32]::GetStdHandle([Win32]::STD_OUTPUT_HANDLE)
+    [uint32]$mode = 0
+    [Win32]::GetConsoleMode($hOut, [ref]$mode)    | Out-Null
+    [Win32]::SetConsoleMode($hOut, $mode -bor [Win32]::ENABLE_VIRTUAL_TERMINAL_PROCESSING) | Out-Null
 
-# Always update tmux pane title to remote cwd on each prompt
-function global:prompt {
-  $esc = [char]27
-  $bel = [char]7
-  $cwd = (Get-Location).Path
-  # DCS passthrough to tmux: ESC P tmux; ESC ]2;title BEL ESC \
-  Write-Host -NoNewline ("${esc}Ptmux;${esc}]2;${cwd}${bel}${esc}\")
-  "PS $cwd> "
+    # Always update tmux pane title to remote cwd on each prompt
+    function global:prompt {
+      $esc = [char]27
+      $bel = [char]7
+      $cwd = (Get-Location).Path
+      # DCS passthrough to tmux: ESC P tmux; ESC ]2;title BEL ESC \
+      Write-Host -NoNewline ("${esc}Ptmux;${esc}]2;${cwd}${bel}${esc}\")
+      "PS $cwd> "
+    }
 }
 Log-Time 'TmuxSSH setup finished'
 
@@ -561,13 +623,12 @@ if ($ompExecutable -and (Test-Path -LiteralPath $ompExecutable -PathType Leaf)) 
             $null
         }
         if (Test-Path -LiteralPath $customTheme -PathType Leaf) {
-            $ompTheme = $customTheme
+            & $ompExecutable init pwsh --config $customTheme | Invoke-Expression
         } elseif ($bundledTheme -and (Test-Path -LiteralPath $bundledTheme -PathType Leaf)) {
-            $ompTheme = $bundledTheme
+            & $ompExecutable init pwsh --config $bundledTheme | Invoke-Expression
         } else {
-            $ompTheme = 'https://raw.githubusercontent.com/JanDeDobbeleer/oh-my-posh/main/themes/atomic.omp.json'
+            & $ompExecutable init pwsh | Invoke-Expression
         }
-        & $ompExecutable init pwsh --config $ompTheme | Invoke-Expression
         Log-Time 'oh-my-posh init finished'
     } catch {
         Write-Warning "Failed OMP init: $($_.Exception.Message)"
@@ -613,7 +674,7 @@ if ($global:DebugProfile) {
 
 # --- END OF PROFILE ---
 
-# Machine/local extras generated by scripts_setup/setup_pwsh_profile.py
+# Machine/local extras generated by scripts_setup/setup_pwsh_profile.py (optional)
 $setupPwshSnippet = $null
 if ($global:DOTFILES_REPO -and (Test-Path $global:DOTFILES_REPO -PathType Container)) {
     $setupPwshSnippet = Join-Path $global:DOTFILES_REPO 'dynamic\setup_pwsh_profile.generated.ps1'
@@ -624,16 +685,5 @@ if ($global:DOTFILES_REPO -and (Test-Path $global:DOTFILES_REPO -PathType Contai
 if ($setupPwshSnippet -and (Test-Path $setupPwshSnippet -PathType Leaf)) {
     . $setupPwshSnippet
 } else {
-    $clipboardModulePath = $null
-    if ($global:SCRIPTS_REPO -and (Test-Path $global:SCRIPTS_REPO -PathType Container)) {
-        $clipboardModulePath = Join-Path $global:SCRIPTS_REPO 'pwsh\ClipboardModule.psm1'
-    } elseif ($env:SCRIPTS_REPO -and (Test-Path $env:SCRIPTS_REPO -PathType Container)) {
-        $clipboardModulePath = Join-Path $env:SCRIPTS_REPO 'pwsh\ClipboardModule.psm1'
-    }
-
-    if ($clipboardModulePath -and (Test-Path $clipboardModulePath -PathType Leaf)) {
-        Import-Module $clipboardModulePath -ErrorAction SilentlyContinue
-    } else {
-        Write-Debug "setup_pwsh_profile snippet missing; skipped ClipboardModule import." -Channel Information -Condition $global:DebugProfile
-    }
+    Write-Debug "setup_pwsh_profile snippet missing; skipping." -Channel Information -Condition $global:DebugProfile
 }

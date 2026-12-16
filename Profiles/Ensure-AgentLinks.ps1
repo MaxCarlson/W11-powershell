@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
 Ensures the repository AGENTS.md is linked into one or more global locations.
 
@@ -12,6 +12,8 @@ param(
     [ValidateSet('AppData', 'Codex', 'Configs', 'All')]
     [string[]]$Locations = @('AppData'),
     [string]$SourcePath,
+    [switch]$NonInteractive,
+    [switch]$Force,
     [Alias('h', 'help')]
     [switch]$ShowHelp
 )
@@ -84,8 +86,23 @@ function Resolve-Locations {
 
 function Confirm-ReplaceTarget {
     param([string]$TargetPath)
-    if (-not (Test-Path $TargetPath)) {
+    if (-not (Test-Path -LiteralPath $TargetPath)) {
         return $true
+    }
+
+    if ($Force) {
+        try {
+            Remove-Item -LiteralPath $TargetPath -Force
+            return $true
+        } catch {
+            Write-Warning ("Failed to remove {0}: {1}" -f $TargetPath, $_)
+            return $false
+        }
+    }
+
+    if ($NonInteractive) {
+        Write-Host "Skipped existing $TargetPath (non-interactive; pass -Force to replace)" -ForegroundColor DarkYellow
+        return $false
     }
 
     $response = Read-Host "AGENTS.md already exists at $TargetPath. Overwrite with symlink? (y/N)"
@@ -95,7 +112,7 @@ function Confirm-ReplaceTarget {
     }
 
     try {
-        Remove-Item -Path $TargetPath -Force
+        Remove-Item -LiteralPath $TargetPath -Force
         return $true
     } catch {
         Write-Warning ("Failed to remove {0}: {1}" -f $TargetPath, $_)

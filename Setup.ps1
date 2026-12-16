@@ -3,36 +3,52 @@
 # Ensure this script is run as Administrator for full functionality.
 
 param(
-    [string[]]$AgentLinkLocations = @('AppData')
+    [string[]]$AgentLinkLocations = @(),
+    [string]$ProfilePath,
+    [switch]$NonInteractive,
+    [switch]$IncludeWslSetup,
+    [switch]$NoPersistEnv,
+    [switch]$SkipRepoEnv
 )
 
 # --- Administrator Check ---
 function Assert-Administrator-Main {
     if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator)) {
         Write-Warning "This setup script performs operations that require Administrator privileges (e.g., installing software, managing scheduled tasks, configuring firewall/network)."
+        if ($NonInteractive) {
+            Write-Error "Administrator privileges are required in -NonInteractive mode."
+            exit 1
+        }
         $choice = Read-Host "Do you want to attempt to re-launch as Administrator? (y/N)"
         if ($choice -eq 'y') {
             Start-Process PowerShell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$($MyInvocation.MyCommand.Definition)`"" -Verb RunAs
             exit # Exit current non-admin session
         } else {
             Write-Error "Administrator privileges are required. Please re-run this script as an Administrator."
-            # Optionally, allow to continue with a warning if some parts can run without admin
-            # Read-Host "Press Enter to continue without admin rights (some operations may fail), or Ctrl+C to exit."
-            exit 1 # Or just exit
+            exit 1
         }
     }
 }
 Assert-Administrator-Main
 
 # --- Script Base Path ---
-# $PSScriptRoot is the directory where the current script (Setup.ps1) is located.
 $ScriptBase = $PSScriptRoot
 Write-Host "Setup script running from: $ScriptBase" -ForegroundColor Yellow
 
 # --- Shared user-level setup (idempotent, also used by Setup-NoAdmin.ps1) ---
 $sharedUserSetup = Join-Path $ScriptBase "Setup\UserSetupCore.ps1"
 if (Test-Path $sharedUserSetup) {
-    . $sharedUserSetup -ScriptBase $ScriptBase -AgentLinkLocations $AgentLinkLocations
+    $coreParams = @{
+        ScriptBase         = $ScriptBase
+        PersistEnv         = (-not $NoPersistEnv)
+        EnsureProfileLink  = $true
+        ConfigureRepoEnv   = (-not $SkipRepoEnv)
+        AgentLinkLocations = $AgentLinkLocations
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ProfilePath)) {
+        $coreParams.ProfilePath = $ProfilePath
+    }
+    . $sharedUserSetup @coreParams
 } else {
     Write-Warning "Shared user setup not found at $sharedUserSetup"
 }
@@ -50,26 +66,22 @@ if (-not (Get-Command pwsh -ErrorAction SilentlyContinue)) {
     Write-Host "PowerShell (pwsh) already available." -ForegroundColor DarkGray
 }
 
-if (-not (Get-Module -ListAvailable -Name PSReadLine)) {
+if ($PSVersionTable.PSVersion.Major -ge 7 -or (Get-Module -ListAvailable -Name PSReadLine)) {
+    Write-Host "PSReadLine already installed." -ForegroundColor DarkGray
+} else {
     try {
-        if (-not (Get-Module -ListAvailable -Name PowerShellGet)) {
-            Write-Host "Installing PowerShellGet (all users)..." -ForegroundColor DarkGray
-            Install-Module -Name PowerShellGet -Force -Scope AllUsers -AllowClobber -ErrorAction Stop
-        }
         Install-Module -Name PSReadLine -Force -Scope AllUsers -AllowClobber -ErrorAction Stop
         Write-Host "PSReadLine installed for all users." -ForegroundColor Green
     } catch {
         Write-Warning ("PSReadLine installation failed: {0}" -f $_)
     }
-} else {
-    Write-Host "PSReadLine already installed." -ForegroundColor DarkGray
 }
 
 # --- Initial Setup Scripts ---
 Write-Host "--- Running initial setup scripts... ---" -ForegroundColor Cyan
 $initialSetupScripts = @(
     "Scripts\SetupScripts\StartSSHAgent.ps1",
-    "Scripts\SetupScripts\ProgramBackup.ps1" # Added default parameters as per your original
+    "Scripts\SetupScripts\ProgramBackup.ps1"
 )
 foreach ($scriptRelPath in $initialSetupScripts) {
     $scriptFullPath = Join-Path -Path $ScriptBase -ChildPath $scriptRelPath
@@ -91,7 +103,7 @@ foreach ($scriptRelPath in $initialSetupScripts) {
 
 # --- Setup Executables in bin/ ---
 Write-Host "--- Setting up executables in bin/... ---" -ForegroundColor Cyan
-$setupExecutablesScript = Join-Path -Path $env:PWSH_REPO -ChildPath "Setup\SetupExecutables.ps1"
+$setupExecutablesScript = Join-Path -Path $ScriptBase -ChildPath "Setup\SetupExecutables.ps1"
 if (Test-Path $setupExecutablesScript) {
     Write-Host "Executing: $setupExecutablesScript"
     try {
@@ -104,12 +116,11 @@ if (Test-Path $setupExecutablesScript) {
 }
 
 # --- Ensure Package Managers and Core Tools ---
-# Assuming Ensure-PackageManagers.ps1 and Install-Packages.ps1 are in a "Setup" subdirectory
 $packageManagerSetupScript = Join-Path -Path $ScriptBase -ChildPath "Setup\Ensure-PackageManagers.ps1"
 if (Test-Path $packageManagerSetupScript) {
     Write-Host "--- Ensuring package managers are available... ---" -ForegroundColor Cyan
     Write-Host "Executing: $packageManagerSetupScript"
-    . $packageManagerSetupScript # Source it to make functions available if needed, or use &
+    . $packageManagerSetupScript
 } else {
     Write-Warning "Ensure-PackageManagers.ps1 not found at $packageManagerSetupScript"
 }
@@ -119,7 +130,7 @@ $installPackagesScript = Join-Path -Path $ScriptBase -ChildPath "Setup\Install-P
 if (Test-Path $installPackagesScript) {
     Write-Host "--- Installing packages from lists... ---" -ForegroundColor Cyan
     Write-Host "Executing: $installPackagesScript"
-    . $installPackagesScript # Source it, or use &
+    . $installPackagesScript
 } else {
     Write-Warning "Install-Packages.ps1 not found at $installPackagesScript"
 }
@@ -129,17 +140,23 @@ $updateEnvPathsScript = Join-Path -Path $ScriptBase -ChildPath "Setup\Update-Env
 if (Test-Path $updateEnvPathsScript) {
     Write-Host "--- Updating environment paths... ---" -ForegroundColor Cyan
     Write-Host "Executing: $updateEnvPathsScript"
-    . $updateEnvPathsScript # Source it, or use &
+    . $updateEnvPathsScript
 } else {
     Write-Warning "Update-EnvironmentPaths.ps1 not found at $updateEnvPathsScript"
 }
 
 # --- WSL Setup (Simplified and Optional by Default) ---
-$EnsureWSLBasicsScriptPath = Join-Path -Path $ScriptBase -ChildPath "Setup\Ensure-WSLBasics.ps1" # Ensure this is the correct path to your new script
+$EnsureWSLBasicsScriptPath = Join-Path -Path $ScriptBase -ChildPath "Setup\Ensure-WSLBasics.ps1"
 
 if (Test-Path $EnsureWSLBasicsScriptPath) {
     Write-Host "--- WSL2 Basic Setup ---" -ForegroundColor Cyan
-    $runWslSetup = Read-Host "Do you want to run the basic WSL2 setup (ensures WSL/Ubuntu, OpenSSH server, and SSH port forwarding)? (y/N)"
+    $runWslSetup = if ($IncludeWslSetup) {
+        'y'
+    } elseif ($NonInteractive) {
+        'n'
+    } else {
+        Read-Host "Do you want to run the basic WSL2 setup (ensures WSL/Ubuntu, OpenSSH server, and SSH port forwarding)? (y/N)"
+    }
     if ($runWslSetup -eq 'y') {
         $shouldProcess = if ($PSCmdlet) {
             $PSCmdlet.ShouldProcess("WSL Basic Setup", "Execute Ensure-WSLBasics.ps1 from $EnsureWSLBasicsScriptPath")
@@ -163,11 +180,9 @@ if (Test-Path $EnsureWSLBasicsScriptPath) {
 
 # --- Run OTHER Scheduled Task Setups ---
 Write-Host "--- Processing other scheduled task setup scripts... ---" -ForegroundColor Cyan
-# Recursively get a list of SetupSchedule.ps1 files from the root of the repository
 $setupFiles = Get-ChildItem -Path $ScriptBase -Filter "SetupSchedule.ps1" -Recurse -ErrorAction SilentlyContinue
 
 foreach ($file in $setupFiles) {
-    # Exclude the WSL2IPUpdater's SetupSchedule.ps1 because Ensure-WSLBasics.ps1 handles it if the user opted in.
     if ($file.FullName -notlike "*Scripts\WSL2IPUpdater\SetupSchedule.ps1*") {
         Write-Host "Executing scheduled task setup: $($file.FullName)"
         try {
@@ -181,4 +196,3 @@ foreach ($file in $setupFiles) {
 }
 
 Write-Host "--- Main Setup.ps1 script finished. ---" -ForegroundColor Green
-# return # Using return is generally safer than exit in scripts that might be sourced.

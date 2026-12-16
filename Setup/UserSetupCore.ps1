@@ -4,8 +4,24 @@ param(
     [switch]$PersistEnv = $true,
     [switch]$EnsureProfileLink = $true,
     [switch]$ConfigureRepoEnv = $true,
-    [string[]]$AgentLinkLocations = @('AppData')
+    [string[]]$AgentLinkLocations = @(),
+    [string]$ProfilePath,
+    [switch]$SkipProfileBackup
 )
+
+function Resolve-UserDocumentsDirectory {
+    $realUserProfile = [Environment]::GetFolderPath('UserProfile')
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE) -and
+        -not [string]::IsNullOrWhiteSpace($realUserProfile) -and
+        -not [StringComparer]::OrdinalIgnoreCase.Equals($env:USERPROFILE.TrimEnd('\'), $realUserProfile.TrimEnd('\'))) {
+        return (Join-Path $env:USERPROFILE 'Documents')
+    }
+    $docs = [Environment]::GetFolderPath('MyDocuments')
+    if (-not [string]::IsNullOrWhiteSpace($docs)) {
+        return $docs
+    }
+    return (Join-Path $HOME 'Documents')
+}
 
 function Invoke-UserSetupCore {
     param(
@@ -13,7 +29,8 @@ function Invoke-UserSetupCore {
         [switch]$PersistEnv,
         [switch]$EnsureProfileLink,
         [switch]$ConfigureRepoEnv,
-        [string[]]$AgentLinkLocations
+        [string[]]$AgentLinkLocations,
+        [string]$ProfilePath
     )
 
     Write-Host "--- User setup (shared) ---" -ForegroundColor Cyan
@@ -37,7 +54,8 @@ function Invoke-UserSetupCore {
         if (Test-Path $resolver) {
             try {
                 . $resolver
-                Initialize-RepoEnvironment -AnchorPath $ScriptBase -AnchorRepoName 'W11-powershell' -PersistScopes @('User') | Out-Null
+                $persistScopes = if ($PersistEnv) { @('User') } else { @() }
+                Initialize-RepoEnvironment -AnchorPath $ScriptBase -AnchorRepoName 'W11-powershell' -PersistScopes $persistScopes | Out-Null
                 Write-Host "Repo environment variables synchronized." -ForegroundColor Green
             } catch {
                 Write-Warning ("Repo environment sync failed: {0}" -f $_)
@@ -45,33 +63,37 @@ function Invoke-UserSetupCore {
         }
     }
 
-    # Ensure durable bootstrap profile (never overwrite without backup)
+    # Ensure durable bootstrap profile block (never overwrite user lines or DevEnv block)
     if ($EnsureProfileLink) {
         $profileTarget = Join-Path $ScriptBase "Profiles\CustomProfile.ps1"
         $bootstrapScript = Join-Path $ScriptBase "Profiles\Install-ProfileBootstrap.ps1"
-        $profilePath = "$HOME\Documents\PowerShell\Microsoft.PowerShell_profile.ps1"
-        if (-not (Test-Path (Split-Path $profilePath -Parent))) {
-            New-Item -ItemType Directory -Path (Split-Path $profilePath -Parent) -Force | Out-Null
+        $resolvedProfilePath = if (-not [string]::IsNullOrWhiteSpace($ProfilePath)) {
+            $ProfilePath
+        } else {
+            Join-Path (Resolve-UserDocumentsDirectory) "PowerShell\Microsoft.PowerShell_profile.ps1"
         }
-        if (-not (Test-Path $profileTarget)) {
+        $profileParent = Split-Path $resolvedProfilePath -Parent
+        if (-not (Test-Path -LiteralPath $profileParent -PathType Container)) {
+            New-Item -ItemType Directory -Path $profileParent -Force | Out-Null
+        }
+        if (-not (Test-Path -LiteralPath $profileTarget -PathType Leaf)) {
             Write-Warning "CustomProfile.ps1 not found at $profileTarget"
-        } elseif (-not (Test-Path $bootstrapScript)) {
+        } elseif (-not (Test-Path -LiteralPath $bootstrapScript -PathType Leaf)) {
             Write-Warning "Install-ProfileBootstrap.ps1 not found at $bootstrapScript"
         } else {
-            try {
-                & $bootstrapScript -Action Install -ProfilePaths @($profilePath) -RepoRoot $ScriptBase -Apply
-            } catch {
-                Write-Warning ("Failed to install durable profile bootstrap: {0}" -f $_)
+            & $bootstrapScript -Action Install -ProfilePaths @($resolvedProfilePath) -RepoRoot $ScriptBase -Apply
+            if ($LASTEXITCODE -ne 0) {
+                throw "Install-ProfileBootstrap.ps1 failed with exit code $LASTEXITCODE"
             }
         }
     }
 
-    # Ensure agent instructions are linked globally
+    # Agent instructions are owned by dotfiles / local-agent unless explicitly requested.
     if ($AgentLinkLocations -and $AgentLinkLocations.Count -gt 0) {
         $agentLinkScript = Join-Path $ScriptBase "Profiles\Ensure-AgentLinks.ps1"
-        if (Test-Path $agentLinkScript) {
+        if (Test-Path -LiteralPath $agentLinkScript -PathType Leaf) {
             try {
-                & $agentLinkScript -Locations $AgentLinkLocations
+                & $agentLinkScript -Locations $AgentLinkLocations -NonInteractive
             } catch {
                 Write-Warning ("Failed to link AGENTS.md into requested locations: {0}" -f $_)
             }
@@ -83,4 +105,4 @@ function Invoke-UserSetupCore {
     Write-Host "--- User setup complete ---" -ForegroundColor Cyan
 }
 
-Invoke-UserSetupCore -ScriptBase $ScriptBase -PersistEnv:$PersistEnv -EnsureProfileLink:$EnsureProfileLink -ConfigureRepoEnv:$ConfigureRepoEnv -AgentLinkLocations $AgentLinkLocations
+Invoke-UserSetupCore -ScriptBase $ScriptBase -PersistEnv:$PersistEnv -EnsureProfileLink:$EnsureProfileLink -ConfigureRepoEnv:$ConfigureRepoEnv -AgentLinkLocations $AgentLinkLocations -ProfilePath $ProfilePath

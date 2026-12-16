@@ -1,85 +1,63 @@
 # File: Setup-NoAdmin.ps1
 # Non-Administrator Setup Script
-# Performs user-level configuration only (no package installation, no scheduled tasks)
+# Performs idempotent user-level configuration without prompts or network installs by default.
 
+[CmdletBinding()]
 param(
-    [string[]]$AgentLinkLocations = @('AppData')
+    [string[]]$AgentLinkLocations = @(),
+    [string]$ProfilePath,
+    [switch]$NoPersistEnv,
+    [switch]$SkipRepoEnv,
+    [switch]$InstallTools,
+    [switch]$TestProfile
 )
 
 $ErrorActionPreference = 'Stop'
 
-# --- Script Base Path ---
 $ScriptBase = $PSScriptRoot
 Write-Host "Setup script running from: $ScriptBase" -ForegroundColor Cyan
 
 # --- Shared user-level setup (same core as admin script) ---
 $sharedUserSetup = Join-Path $ScriptBase "Setup\UserSetupCore.ps1"
-if (Test-Path $sharedUserSetup) {
-    . $sharedUserSetup -ScriptBase $ScriptBase -AgentLinkLocations $AgentLinkLocations
+if (Test-Path -LiteralPath $sharedUserSetup -PathType Leaf) {
+    $coreParams = @{
+        ScriptBase         = $ScriptBase
+        PersistEnv         = (-not $NoPersistEnv)
+        EnsureProfileLink  = $true
+        ConfigureRepoEnv   = (-not $SkipRepoEnv)
+        AgentLinkLocations = $AgentLinkLocations
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ProfilePath)) {
+        $coreParams.ProfilePath = $ProfilePath
+    }
+    . $sharedUserSetup @coreParams
 } else {
     Write-Warning "Shared user setup not found at $sharedUserSetup"
 }
 
 # --- PowerShell + PSReadLine (current user scope) ---
+# PowerShell 7+ bundles PSReadLine; only check/install on legacy Windows PowerShell when -InstallTools is requested.
 Write-Host ""
 Write-Host "--- Checking PowerShell + PSReadLine (user) ---" -ForegroundColor Cyan
-if (-not (Get-Module -ListAvailable -Name PSReadLine)) {
+if ($PSVersionTable.PSVersion.Major -ge 7 -or (Get-Module -ListAvailable -Name PSReadLine)) {
+    Write-Host "PSReadLine already available." -ForegroundColor DarkGray
+} elseif ($InstallTools) {
     try {
-        if (-not (Get-Module -ListAvailable -Name PowerShellGet)) {
-            Write-Host "Installing PowerShellGet (current user)..." -ForegroundColor DarkGray
-            Install-Module -Name PowerShellGet -Force -Scope CurrentUser -AllowClobber -ErrorAction Stop
-        }
         Install-Module -Name PSReadLine -Force -Scope CurrentUser -AllowClobber -ErrorAction Stop
         Write-Host "PSReadLine installed for current user." -ForegroundColor Green
     } catch {
         Write-Warning "PSReadLine installation (user) failed: $_"
     }
 } else {
-    Write-Host "PSReadLine already available." -ForegroundColor DarkGray
+    Write-Host "PSReadLine not found; re-run with -InstallTools to install for CurrentUser." -ForegroundColor DarkYellow
 }
 
 # --- Integration with scripts repo ---
 Write-Host ""
 Write-Host "--- Checking integration with scripts repo... ---" -ForegroundColor Cyan
 $scriptsDir = Join-Path (Split-Path $ScriptBase -Parent) "scripts"
-if (Test-Path $scriptsDir) {
+if (Test-Path -LiteralPath $scriptsDir -PathType Container) {
     Write-Host "OK: Found scripts repo at: $scriptsDir" -ForegroundColor Green
-
-    # Check if scripts setup has been run
-    $scriptsVenv = Join-Path $scriptsDir ".venv"
-    if (Test-Path $scriptsVenv) {
-        Write-Host "OK: Scripts repo venv exists" -ForegroundColor Green
-    } else {
-        Write-Host "WARNING: Scripts repo venv not found. Run bootstrap in scripts repo:" -ForegroundColor Yellow
-        Write-Host "  cd $scriptsDir" -ForegroundColor Yellow
-        Write-Host "  .\bootstrap.ps1 -v" -ForegroundColor Yellow
-    }
-
-    # Check if dotfiles dynamic configs exist
-    $dotfilesDir = Join-Path (Split-Path $ScriptBase -Parent) "dotfiles"
-    if (Test-Path $dotfilesDir) {
-        $dynamicDir = Join-Path $dotfilesDir "dynamic"
-        if (Test-Path $dynamicDir) {
-            Write-Host "OK: Found dotfiles dynamic configs at: $dynamicDir" -ForegroundColor Green
-
-            # List what's available
-            $configs = @(
-                "setup_pyscripts_aliases.ps1"
-                "setup_pyscripts_functions.ps1"
-                "venv_auto_activation.ps1"
-            )
-            foreach ($cfg in $configs) {
-                $cfgPath = Join-Path $dynamicDir $cfg
-                if (Test-Path $cfgPath) {
-                    Write-Host "  OK: $cfg" -ForegroundColor DarkGreen
-                } else {
-                    Write-Host "  MISSING: $cfg" -ForegroundColor DarkGray
-                }
-            }
-        } else {
-            Write-Host "WARNING: Dotfiles dynamic directory not found" -ForegroundColor Yellow
-        }
-    }
 } else {
     Write-Host "Scripts repo not found at expected location: $scriptsDir" -ForegroundColor DarkGray
 }
@@ -89,11 +67,11 @@ Write-Host ""
 Write-Host "--- Environment Check ---" -ForegroundColor Cyan
 $tools = @{
     "oh-my-posh" = "Oh My Posh (prompt theme)"
-    "eza" = "Modern replacement for ls"
-    "zoxide" = "Smarter cd command"
-    "fnm" = "Fast Node Manager"
-    "git" = "Git"
-    "python" = "Python"
+    "eza"        = "Modern replacement for ls"
+    "zoxide"     = "Smarter cd command"
+    "fnm"        = "Fast Node Manager"
+    "git"        = "Git"
+    "python"     = "Python"
 }
 
 $missingTools = @()
@@ -106,77 +84,56 @@ foreach ($tool in $tools.Keys) {
     }
 }
 
-# --- Optional Tool Installation ---
-if ($missingTools.Count -gt 0) {
+# --- Optional Tool Installation (opt-in only, never prompts interactively) ---
+if ($InstallTools -and $missingTools.Count -gt 0) {
     Write-Host ""
     Write-Host "--- Optional Tool Installation ---" -ForegroundColor Cyan
-    Write-Host "Missing tools detected: $($missingTools -join ', ')" -ForegroundColor Yellow
-    $installTools = Read-Host "Install missing tools via winget? (y/N)"
+    $wingetPackages = @{
+        "oh-my-posh" = "JanDeDobbeleer.OhMyPosh"
+        "eza"        = "eza-community.eza"
+        "zoxide"     = "ajeetdsouza.zoxide"
+        "fnm"        = "Schniz.fnm"
+        "git"        = "Git.Git"
+    }
 
-    if ($installTools -eq 'y') {
-        $wingetPackages = @{
-            "oh-my-posh" = "JanDeDobbeleer.OhMyPosh"
-            "eza" = "eza-community.eza"
-            "zoxide" = "ajeetdsouza.zoxide"
-            "fnm" = "Schniz.fnm"
-            "git" = "Git.Git"
-        }
-
-        foreach ($tool in $missingTools) {
-            if ($wingetPackages.ContainsKey($tool)) {
-                Write-Host "Installing $tool..." -ForegroundColor Cyan
-                try {
-                    winget install --id $wingetPackages[$tool] -e --silent --accept-package-agreements --accept-source-agreements
-                    Write-Host "  OK: $tool installed" -ForegroundColor Green
-                } catch {
-                    Write-Warning "Failed to install $tool : $_"
-                }
+    foreach ($tool in $missingTools) {
+        if ($wingetPackages.ContainsKey($tool)) {
+            Write-Host "Installing $tool..." -ForegroundColor Cyan
+            try {
+                winget install --id $wingetPackages[$tool] -e --silent --accept-package-agreements --accept-source-agreements
+                Write-Host "  OK: $tool installed" -ForegroundColor Green
+            } catch {
+                Write-Warning "Failed to install $tool : $_"
             }
         }
+    }
 
-        # Configure oh-my-posh themes path if installed
-        if ($missingTools -contains "oh-my-posh" -and (Get-Command oh-my-posh -ErrorAction SilentlyContinue)) {
-            Write-Host "Configuring oh-my-posh themes..." -ForegroundColor Cyan
-            $themesPath = "$env:LOCALAPPDATA\Programs\oh-my-posh\themes"
-            if (Test-Path $themesPath) {
+    if ($missingTools -contains "oh-my-posh" -and (Get-Command oh-my-posh -ErrorAction SilentlyContinue)) {
+        $themesPath = Join-Path $env:LOCALAPPDATA "Programs\oh-my-posh\themes"
+        if (Test-Path -LiteralPath $themesPath -PathType Container) {
+            if (-not $NoPersistEnv) {
                 [System.Environment]::SetEnvironmentVariable('POSH_THEMES_PATH', $themesPath, [System.EnvironmentVariableTarget]::User)
-                Write-Host "  OK: POSH_THEMES_PATH set to $themesPath" -ForegroundColor Green
             }
+            Write-Host "  OK: POSH_THEMES_PATH set to $themesPath" -ForegroundColor Green
         }
-
-        Write-Host ""
-        Write-Host "Tools installed. Restart PowerShell to use them." -ForegroundColor Yellow
     }
 }
 
-# --- Final Instructions ---
 Write-Host ""
 Write-Host "--- Setup Complete (Non-Admin Mode) ---" -ForegroundColor Green
-Write-Host ""
-Write-Host "Next steps:" -ForegroundColor Cyan
-Write-Host "  1. Close and reopen PowerShell to load the new profile" -ForegroundColor Yellow
-Write-Host "  2. Your custom modules will auto-load from: $ScriptBase\Config\Modules\" -ForegroundColor Yellow
-Write-Host "  3. To enable venv auto-activation, ensure scripts repo is set up" -ForegroundColor Yellow
-Write-Host ""
-Write-Host "To run admin-only setup (packages, scheduled tasks, WSL):" -ForegroundColor Cyan
-Write-Host "  Run: .\Setup.ps1 (as Administrator)" -ForegroundColor Yellow
-Write-Host ""
-Write-Host "Environment variables set:" -ForegroundColor Cyan
 Write-Host "  PWSH_REPO = $ScriptBase" -ForegroundColor Yellow
 
-# --- Optional: Test Profile Load ---
-Write-Host ""
-$testProfile = Read-Host "Test load the custom profile now? (y/N)"
-if ($testProfile -eq 'y') {
-    Write-Host ""
-    Write-Host "Testing profile load..." -ForegroundColor Cyan
-    try {
-        . "$HOME\Documents\PowerShell\Microsoft.PowerShell_profile.ps1"
-        Write-Host "OK: Profile loaded successfully!" -ForegroundColor Green
-    } catch {
-        Write-Warning "Profile load failed: $_"
-        Write-Host "Check the profile for errors." -ForegroundColor Yellow
+if ($TestProfile) {
+    $resolvedProfile = if (-not [string]::IsNullOrWhiteSpace($ProfilePath)) {
+        $ProfilePath
+    } else {
+        $docs = [Environment]::GetFolderPath('MyDocuments')
+        if ([string]::IsNullOrWhiteSpace($docs)) { $docs = Join-Path $HOME 'Documents' }
+        Join-Path $docs "PowerShell\Microsoft.PowerShell_profile.ps1"
     }
+    Write-Host "Testing profile load ($resolvedProfile)..." -ForegroundColor Cyan
+    . $resolvedProfile
+    Write-Host "OK: Profile loaded successfully!" -ForegroundColor Green
 }
 
 Write-Host ""

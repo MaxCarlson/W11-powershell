@@ -14,12 +14,13 @@ param(
 )
 
 $PSScriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Definition
-$listsDir = Join-Path $PSScriptRoot "InstalledPackages" "Lists" # Corrected path
+$installedPackagesDir = Join-Path $PSScriptRoot "InstalledPackages"
+$listsDir = Join-Path $installedPackagesDir "Lists"
 $masterFile = Join-Path $listsDir 'master.packages.txt'
 $machineFile = Join-Path $listsDir "machine.$($env:COMPUTERNAME).packages.txt"
-$catalogFile = Join-Path $listsDir 'package-catalog.json'
-$selectionFile = Join-Path $listsDir 'selected.packages.txt'
-$ignoredLogFile = Join-Path $listsDir 'ignored.auto.txt'
+$catalogFile = Join-Path $installedPackagesDir 'package-catalog.json'
+$selectionFile = Join-Path $installedPackagesDir 'selected.packages.txt'
+$ignoredLogFile = Join-Path $installedPackagesDir 'ignored.auto.txt'
 
 if ($DryRun) {
     Write-Host "--- DRY RUN MODE ENABLED --- No changes will be made." -ForegroundColor Magenta
@@ -40,7 +41,7 @@ function Get-SelectionFromCatalog {
             }
         }
     } catch {
-        Write-Warning "Failed to read package catalog at $CatalogPath: $_"
+        Write-Warning "Failed to read package catalog at ${CatalogPath}: $_"
     }
     return $selected | Sort-Object -Unique
 }
@@ -52,8 +53,12 @@ if (Test-Path $selectionFile) {
 } elseif (Test-Path $catalogFile) {
     $selectionList = Get-SelectionFromCatalog -CatalogPath $catalogFile
     if ($selectionList.Count -gt 0) {
-        Write-Host "No selection file found; using catalog defaults and writing $selectionFile" -ForegroundColor DarkGray
-        $selectionList | Set-Content -Path $selectionFile -Encoding UTF8
+        if (-not $DryRun) {
+            Write-Host "No selection file found; using catalog defaults and writing $selectionFile" -ForegroundColor DarkGray
+            $selectionList | Set-Content -Path $selectionFile -Encoding UTF8
+        } else {
+            Write-Host "No selection file found; using catalog defaults (dry run)." -ForegroundColor DarkGray
+        }
         $sourceLabel = "catalog defaults"
     } else {
         $selectionList = @()
@@ -103,7 +108,7 @@ foreach ($entry in $desiredPackagesAndEnvs) {
         $ignored.Add($entry)
         continue
     }
-    $validDesired.Add("$mgr:$rest")
+    $validDesired.Add("${mgr}:$rest")
 }
 $desiredPackagesAndEnvs = $validDesired | Sort-Object -Unique
 if ($ignored.Count -gt 0) {
