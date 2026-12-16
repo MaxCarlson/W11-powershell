@@ -271,6 +271,21 @@ foreach ($group in $groupedActions) {
             }
         }
         'psmodule' {
+            # Non-interactive runs hang on the NuGet-provider and untrusted-repository prompts, so settle both once.
+            if (-not $script:PSGalleryPrepared) {
+                $script:PSGalleryPrepared = $true
+                try {
+                    $nuget = Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue |
+                        Where-Object { $_.Version -ge [version]'2.8.5.201' }
+                    if (-not $nuget) {
+                        Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Scope CurrentUser -Force -Confirm:$false -ErrorAction Stop | Out-Null
+                    }
+                    $gallery = Get-PSRepository -Name PSGallery -ErrorAction SilentlyContinue
+                    if ($gallery -and $gallery.InstallationPolicy -ne 'Trusted') {
+                        Set-PSRepository -Name PSGallery -InstallationPolicy Trusted -ErrorAction Stop
+                    }
+                } catch { Write-Warning "  Could not prepare NuGet provider / PSGallery trust: $_" }
+            }
             foreach ($moduleName in $packageIdentifiers) {
                 Write-Host "  Installing PowerShell module: $moduleName"
                 try {
