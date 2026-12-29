@@ -662,6 +662,10 @@ if ($global:DOTFILES_REPO -and (Test-Path $global:DOTFILES_REPO)) {
     if (Test-Path $psAliases) { . $psAliases }
     if (Test-Path $psFuncs)   { . $psFuncs   }
     if (Test-Path $venvActivation) { . $venvActivation }
+
+    # Written by 'scripts-help integrate --apply': passes live aliases/functions to ag/fg/mg/xg.
+    $agIntegration = Join-Path $dyn 'ag_integration.ps1'
+    if (Test-Path $agIntegration) { . $agIntegration }
 } else {
     Write-Debug "DOTFILES_REPO not found, skipping pyscripts setup." -Channel Information -Condition $global:DebugProfile
 }
