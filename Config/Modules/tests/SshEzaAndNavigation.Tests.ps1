@@ -169,6 +169,8 @@ Describe 'CDModule Location Macros and Tab Expansion' {
             cddot  = Join-Path $HOME 'src\dotfiles'
             cdspm  = Join-Path $HOME 'src\shared-python-modules'
             cdllm  = Join-Path $HOME 'src\llm-agent-toolkit'
+            cdsw   = Join-Path $HOME 'src\stonewake'
+            cdpl   = Join-Path $HOME 'src\plans'
             cdtor  = 'C:\Torrents'
             cdtord = 'D:\Torrents'
             cdpo   = 'D:\Pictures\Saved'
@@ -222,6 +224,15 @@ Describe 'CDModule Location Macros and Tab Expansion' {
         $exp7 | Should Not BeNullOrEmpty
         $exp7.Replacement | Should Be 'C:\Torrents\'
 
+        $exp8 = Get-CdMacroExpansion -Line 'cdsw' -Cursor 4
+        $exp8 | Should Not BeNullOrEmpty
+        $exp8.Replacement | Should Be '~/src/stonewake/'
+
+        $exp9 = Get-CdMacroExpansion -Line 'll cdpl' -Cursor 7
+        $exp9 | Should Not BeNullOrEmpty
+        $exp9.StartOffset | Should Be 3
+        $exp9.Replacement | Should Be '~/src/plans/'
+
         (Get-CdMacroExpansion -Line 'cdsh' -Cursor 4) | Should BeNullOrEmpty
         (Get-CdMacroExpansion -Line 'cdlmt' -Cursor 5) | Should BeNullOrEmpty
 
@@ -257,6 +268,12 @@ Describe 'CDModule Location Macros and Tab Expansion' {
 
             cdllm
             (Get-Location).Path | Should Be (Join-Path $HOME 'src\llm-agent-toolkit')
+
+            cdsw
+            (Get-Location).Path | Should Be (Join-Path $HOME 'src\stonewake')
+
+            cdpl
+            (Get-Location).Path | Should Be (Join-Path $HOME 'src\plans')
         } finally {
             Pop-Location
         }

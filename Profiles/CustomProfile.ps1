@@ -426,6 +426,8 @@ $Global:LazyModuleFunctions = @{
         'cddot',
         'cdspm',
         'cdllm',
+        'cdsw',
+        'cdpl',
         'cdtor',
         'cdtord',
         'cdpo',

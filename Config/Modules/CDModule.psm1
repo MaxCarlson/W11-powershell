@@ -129,6 +129,8 @@ function Resolve-CdMacroPath {
         }
         'cdspm'  { return (Resolve-CdSrcRepoPath -RepoName 'shared-python-modules') }
         'cdllm'  { return (Resolve-CdSrcRepoPath -RepoName 'llm-agent-toolkit') }
+        'cdsw'   { return (Resolve-CdSrcRepoPath -RepoName 'stonewake') }
+        'cdpl'   { return (Resolve-CdSrcRepoPath -RepoName 'plans') }
         'cdtor'  { return $script:CTorrentsPath }
         'cdtord' { return $script:DTorrentsPath }
         'cdpo'   { return $script:PicturesSavedPath }
@@ -254,6 +256,8 @@ function cdmo   { Invoke-CdMacro 'cdmo' }
 function cddot  { Invoke-CdMacro 'cddot' }
 function cdspm  { Invoke-CdMacro 'cdspm' }
 function cdllm  { Invoke-CdMacro 'cdllm' }
+function cdsw   { Invoke-CdMacro 'cdsw' }
+function cdpl   { Invoke-CdMacro 'cdpl' }
 function cdtor  { Invoke-CdMacro 'cdtor' }
 function cdtord { Invoke-CdMacro 'cdtord' }
 function cdpo   { Invoke-CdMacro 'cdpo' }
