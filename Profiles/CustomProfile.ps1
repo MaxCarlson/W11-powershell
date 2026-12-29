@@ -504,6 +504,9 @@ if ((Get-Command winget -ErrorAction SilentlyContinue) -and (Get-Module -ListAva
 
 if (Get-Command fnm -ErrorAction SilentlyContinue) {
     try {
+        # "fnm env" writes PATH into a double-quoted string, so a stray quote in any entry
+        # (seen: a Machine PATH entry ending in ") breaks it. Quotes are not valid in folder names.
+        if ($env:PATH.Contains('"')) { $env:PATH = $env:PATH.Replace('"', '') }
         fnm env 2>$null | ForEach-Object { Invoke-Expression $_ }
         Log-Time 'FNM initialized'
     } catch {
