@@ -131,6 +131,15 @@ function Resolve-CdMacroPath {
         'cdllm'  { return (Resolve-CdSrcRepoPath -RepoName 'llm-agent-toolkit') }
         'cdsw'   { return (Resolve-CdSrcRepoPath -RepoName 'stonewake') }
         'cdpl'   { return (Resolve-CdSrcRepoPath -RepoName 'plans') }
+        # Drive roots and B: folders are literals: Join-Path fails when a drive is absent.
+        'cddb'   { return $script:B_Path }
+        'cddc'   { return 'C:\' }
+        'cddd'   { return 'D:\' }
+        'cdde'   { return 'E:\' }
+        'cddoc'  { return (Join-Path $script:HomePath 'Documents') }
+        'cdstar' { return 'B:\stars' }
+        'cdyt'   { return 'B:\vids\ytaedl' }
+        'cdytc'  { return 'B:\vids\ytaedl\ytaedl_confinement' }
         'cdtor'  { return $script:CTorrentsPath }
         'cdtord' { return $script:DTorrentsPath }
         'cdpo'   { return $script:PicturesSavedPath }
@@ -242,6 +251,18 @@ function cdb    { Invoke-CdMacro 'cdb' }
 function cdbh   { Invoke-CdMacro 'cdbh' }
 function cddl   { Invoke-CdMacro 'cddl' }
 function cdobs  { Invoke-CdMacro 'cdobs' }
+function cddoc  { Invoke-CdMacro 'cddoc' }
+
+# Drive roots use "cdd<letter>": command names ignore case, so cdD would collide with cdd
+function cddb   { Invoke-CdMacro 'cddb' }
+function cddc   { Invoke-CdMacro 'cddc' }
+function cddd   { Invoke-CdMacro 'cddd' }
+function cdde   { Invoke-CdMacro 'cdde' }
+
+# Media directories on B:
+function cdstar { Invoke-CdMacro 'cdstar' }
+function cdyt   { Invoke-CdMacro 'cdyt' }
+function cdytc  { Invoke-CdMacro 'cdytc' }
 
 # Repository directories (dynamically detected)
 function cdsrc  { Invoke-CdMacro 'cdsrc' }

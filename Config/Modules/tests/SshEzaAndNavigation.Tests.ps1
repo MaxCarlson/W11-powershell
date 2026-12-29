@@ -171,6 +171,14 @@ Describe 'CDModule Location Macros and Tab Expansion' {
             cdllm  = Join-Path $HOME 'src\llm-agent-toolkit'
             cdsw   = Join-Path $HOME 'src\stonewake'
             cdpl   = Join-Path $HOME 'src\plans'
+            cddb   = 'B:\'
+            cddc   = 'C:\'
+            cddd   = 'D:\'
+            cdde   = 'E:\'
+            cddoc  = Join-Path $HOME 'Documents'
+            cdstar = 'B:\stars'
+            cdyt   = 'B:\vids\ytaedl'
+            cdytc  = 'B:\vids\ytaedl\ytaedl_confinement'
             cdtor  = 'C:\Torrents'
             cdtord = 'D:\Torrents'
             cdpo   = 'D:\Pictures\Saved'
@@ -233,6 +241,19 @@ Describe 'CDModule Location Macros and Tab Expansion' {
         $exp9.StartOffset | Should Be 3
         $exp9.Replacement | Should Be '~/src/plans/'
 
+        $exp10 = Get-CdMacroExpansion -Line 'cddd' -Cursor 4
+        $exp10 | Should Not BeNullOrEmpty
+        $exp10.Length | Should Be 4
+        $exp10.Replacement | Should Be 'D:\'
+
+        $exp11 = Get-CdMacroExpansion -Line 'll cdde' -Cursor 7
+        $exp11 | Should Not BeNullOrEmpty
+        $exp11.StartOffset | Should Be 3
+        $exp11.Replacement | Should Be 'E:\'
+
+        (Get-CdMacroExpansion -Line 'cddoc' -Cursor 5).Replacement | Should Be '~/Documents/'
+        (Get-CdMacroExpansion -Line 'cdytc' -Cursor 5).Replacement | Should Be 'B:\vids\ytaedl\ytaedl_confinement\'
+
         (Get-CdMacroExpansion -Line 'cdsh' -Cursor 4) | Should BeNullOrEmpty
         (Get-CdMacroExpansion -Line 'cdlmt' -Cursor 5) | Should BeNullOrEmpty
 
@@ -274,6 +295,12 @@ Describe 'CDModule Location Macros and Tab Expansion' {
 
             cdpl
             (Get-Location).Path | Should Be (Join-Path $HOME 'src\plans')
+
+            foreach ($name in 'cddb', 'cddc', 'cddd', 'cdde', 'cddoc', 'cdstar', 'cdyt', 'cdytc') {
+                Set-Location $repoRoot
+                & $name
+                (Get-Location).Path | Should Be (Resolve-CdMacroPath -Name $name)
+            }
         } finally {
             Pop-Location
         }
